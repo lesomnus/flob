@@ -504,3 +504,95 @@ func TestPrefixesKeepApart(t *testing.T) {
 		}
 	})
 }
+
+// pausingReader hands out its content, but stops once it has given after
+// bytes, until it is let go on.
+type pausingReader struct {
+	content []byte
+	after   int
+	paused  chan struct{} // closed when it stops
+	resume  chan struct{} // closed to let it go on
+
+	mu    sync.Mutex
+	given int
+}
+
+func (r *pausingReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	given := r.given
+	r.mu.Unlock()
+	if given == r.after {
+		close(r.paused)
+		<-r.resume
+	}
+	if given >= len(r.content) {
+		return 0, io.EOF
+	}
+	end := len(r.content)
+	if given < r.after {
+		end = r.after
+	}
+	n := copy(p, r.content[given:end])
+	r.mu.Lock()
+	r.given += n
+	r.mu.Unlock()
+	return n, nil
+}
+
+func (r *pausingReader) read() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.given
+}
+
+// TestStagedBlobReclaimedMidUpload reclaims an Add's staged blob while it
+// waits on its reader after the first chunk: the Add stops at its next chunk,
+// without reading the rest, and leaves no chunk rows.
+func TestStagedBlobReclaimedMidUpload(t *testing.T) {
+	const chunk = 8
+	forEach(t, func(t *testing.T, b backend) {
+		p := b.stores(t, flob.SqlConfig{ChunkSize: chunk})
+		r := &pausingReader{
+			content: randomBytes(t, 6*chunk),
+			after:   chunk,
+			paused:  make(chan struct{}),
+			resume:  make(chan struct{}),
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := p.Use("a").Add(t.Context(), flob.Meta{}, r)
+			done <- err
+		}()
+
+		select {
+		case <-r.paused:
+		case err := <-done:
+			t.Fatalf("Add ended before its reader paused: %v", err)
+		}
+		var id string
+		q := b.bind(strings.ReplaceAll("SELECT id FROM {p}blob WHERE digest IS NULL", "{p}", p.prefix))
+		if err := p.db.QueryRowContext(t.Context(), q).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+		if n, err := p.Reclaim(t.Context(), time.Millisecond); err != nil || n != 1 {
+			t.Fatalf("Reclaim = %d, %v", n, err)
+		}
+		close(r.resume)
+
+		err := <-done
+		if err == nil || !strings.Contains(err.Error(), "reclaimed") {
+			t.Fatalf("Add = %v; want the staged blob reclaimed", err)
+		}
+		// The first chunk, and the one it was writing when it found out.
+		if got := r.read(); got != 2*chunk {
+			t.Errorf("reader gave %d bytes; want %d", got, 2*chunk)
+		}
+		if n := p.count(t, "chunk", "blob_id = ?", id); n != 0 {
+			t.Errorf("%d chunk rows left", n)
+		}
+		if n := p.count(t, "blob", ""); n != 0 {
+			t.Errorf("%d blob rows left", n)
+		}
+	})
+}

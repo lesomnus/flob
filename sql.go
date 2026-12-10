@@ -123,7 +123,7 @@ func NewSqlStores(cfg SqlConfig) (*SqlStores, error) {
 		chunkSize:   chunkSize,
 		maxBlobSize: maxBlobSize,
 	}
-	s.q = newSqlQueries(s.bind)
+	s.q = newSqlQueries(s.bind, s.bytesType())
 	return s, nil
 }
 
@@ -170,7 +170,7 @@ type sqlQueries struct {
 	chunkInsert, chunkRead, chunkDelete                    string
 }
 
-func newSqlQueries(bind func(string) string) sqlQueries {
+func newSqlQueries(bind func(string) string, bytesType string) sqlQueries {
 	page := strconv.Itoa(sqlPage)
 	return sqlQueries{
 		refExists:     bind(`SELECT 1 FROM {p}ref WHERE ns = ? AND digest = ?`),
@@ -194,20 +194,28 @@ func newSqlQueries(bind func(string) string) sqlQueries {
 		blobCandidates:  bind(`SELECT b.id, b.touched FROM {p}blob b WHERE b.touched < ? AND b.id > ? AND NOT EXISTS (SELECT 1 FROM {p}ref r WHERE r.blob_id = b.id) ORDER BY b.id LIMIT ` + page),
 		blobReclaim:     bind(`DELETE FROM {p}blob WHERE id = ? AND touched < ? AND touched = ? AND NOT EXISTS (SELECT 1 FROM {p}ref WHERE blob_id = ?)`),
 
-		chunkInsert: bind(`INSERT INTO {p}chunk (blob_id, seq, data) VALUES (?, ?, ?)`),
+		// Only while the blob is still staged: a reclaim that took its row
+		// stops the upload at its next chunk. A parameter in a SELECT list
+		// has no column to take its type from, so it is cast.
+		chunkInsert: bind(`INSERT INTO {p}chunk (blob_id, seq, data) SELECT CAST(? AS TEXT), CAST(? AS INTEGER), CAST(? AS ` + bytesType + `) WHERE EXISTS (SELECT 1 FROM {p}blob WHERE id = ? AND digest IS NULL)`),
 		chunkRead:   bind(`SELECT data FROM {p}chunk WHERE blob_id = ? AND seq = ?`),
 		chunkDelete: bind(`DELETE FROM {p}chunk WHERE blob_id = ?`),
 	}
+}
+
+// bytesType is the column type of bytes.
+func (s *SqlStores) bytesType() string {
+	if s.dialect == SqlPostgres {
+		return "BYTEA"
+	}
+	return "BLOB"
 }
 
 // Init makes the tables if they are not there, and checks that tables which
 // are there are of the layout this version knows. It may run any number of
 // times, from any number of processes at once.
 func (s *SqlStores) Init(ctx context.Context) error {
-	bytesType := "BLOB"
-	if s.dialect == SqlPostgres {
-		bytesType = "BYTEA"
-	}
+	bytesType := s.bytesType()
 	tables := []string{
 		`CREATE TABLE IF NOT EXISTS {p}blob (id TEXT PRIMARY KEY, digest TEXT UNIQUE, size BIGINT NOT NULL, chunk_size INTEGER NOT NULL, touched BIGINT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS {p}chunk (blob_id TEXT NOT NULL, seq INTEGER NOT NULL, data ` + bytesType + ` NOT NULL, PRIMARY KEY (blob_id, seq))`,
@@ -379,8 +387,12 @@ func (s *SqlStore) Add(ctx context.Context, m Meta, r io.Reader) (Meta, error) {
 				return m, fmt.Errorf("%w: over %d bytes", ErrBlobTooLarge, s.g.maxBlobSize)
 			}
 			h.Write(buf[:n])
-			if _, err := s.g.db.ExecContext(ctx, s.g.q.chunkInsert, id, seq, buf[:n]); err != nil {
+			written, err := rowsAffected(s.g.db.ExecContext(ctx, s.g.q.chunkInsert, id, seq, buf[:n], id))
+			if err != nil {
 				return m, fmt.Errorf("stage chunk %d: %w", seq, err)
+			}
+			if written == 0 {
+				return m, errSqlStagedGone
 			}
 		}
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {

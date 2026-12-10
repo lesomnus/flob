@@ -90,7 +90,9 @@ asks it to.
   upload. Then one short transaction publishes it: it touches the blob already
   there with that digest and uses that one, or gives the new row its digest,
   and writes the reference. A digest that does not match, a blob over
-  `MaxBlobSize`, or a reader that fails, removes what was written. With a digest
+  `MaxBlobSize`, or a reader that fails, removes what was written. A chunk is
+  written only while its blob is still unpublished and there: an upload whose
+  blob a reclaim took stops at its next chunk, without reading the rest. With a digest
   given, a store that already holds it answers `ErrAlreadyExists` without
   reading.
 - **`Open`** answers a reader that reads one chunk at a time, under `Open`'s
@@ -143,6 +145,15 @@ bytes remains in the tables.
 - **No staged uploads, fills, or presigned URLs.** `SqlStore` implements none of
   `Stager`, `Filler` and `Presigner`. A read-through cache with a SQL primary
   streams from its origin and writes with `Add`.
+- **Chunks a stopped process leaves.** A reclaim that takes an unpublished
+  blob while its `Add` is writing a chunk can leave that one chunk, which the
+  `Add` removes when it fails, at its next chunk or at publishing. A process
+  that stops in exactly that window leaves chunk rows no blob row names, and
+  nothing here removes them. It is a leak of space, invisible to every read,
+  like the ones the README
+  [tolerates](README.md#deliberate-tolerance-of-leaks-under-concurrency); they
+  are seen with `SELECT DISTINCT blob_id FROM flob_chunk c WHERE NOT EXISTS
+  (SELECT 1 FROM flob_blob b WHERE b.id = c.blob_id)`.
 - **The process clock.** `added` and `touched` come from the clock of the
   process that wrote them, so the processes sharing a database should agree on
   the time to within a small part of `grace`. A reclaim whose clock runs ahead
