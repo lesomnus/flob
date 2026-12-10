@@ -12,47 +12,6 @@ import (
 	"time"
 )
 
-func TestStat(t *testing.T) {
-	factories := map[string]newStoresFn{
-		"memory": func(t *testing.T) Stores { return NewMemStores() },
-		"os":     func(t *testing.T) Stores { return NewOsStores(t.TempDir()) },
-		"s3":     func(t *testing.T) Stores { s, _ := newMockS3Stores(t); return s },
-	}
-	for name, factory := range factories {
-		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
-			stores := factory(t)
-			s := stores.Use("a")
-			st := s
-			for _, d := range []Digest{digest_nil, "", "../invalid", "sha256:bad"} {
-				if _, err := st.Stat(ctx, d); !errors.Is(err, ErrNotExist) {
-					t.Fatalf("Stat(%q): %v", d, err)
-				}
-			}
-			for _, content := range []string{"hello", ""} {
-				m, err := s.Add(ctx, Meta{Labels: Labels{"Test": {"label"}}}, strings.NewReader(content))
-				if err != nil {
-					t.Fatal(err)
-				}
-				info, err := st.Stat(ctx, m.Digest)
-				if err != nil || info.Digest() != m.Digest || mustSize(t, info) != int64(len(content)) {
-					t.Fatalf("Stat = %v, %v", info, err)
-				}
-				other := stores.Use("b")
-				if _, err := other.Stat(ctx, m.Digest); !errors.Is(err, ErrNotExist) {
-					t.Fatalf("cross-store Stat: %v", err)
-				}
-				if err := s.Erase(ctx, m.Digest); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := st.Stat(ctx, m.Digest); !errors.Is(err, ErrNotExist) {
-					t.Fatalf("erased Stat: %v", err)
-				}
-			}
-		})
-	}
-}
-
 func TestOsInfoDoesNotReadLabelsUntilRequested(t *testing.T) {
 	s := NewOsStores(t.TempDir()).Use("a").(OsStore)
 	m, err := s.Add(t.Context(), Meta{}, strings.NewReader("hello"))

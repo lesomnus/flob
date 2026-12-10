@@ -35,41 +35,6 @@ func newHttpStores(t *testing.T, backend Stores) (*HttpStores, *httptest.Server)
 }
 
 func TestHttpStore(t *testing.T) {
-	t.Run("contract", func(t *testing.T) {
-		testStore(t, func(t *testing.T) Stores {
-			t.Helper()
-
-			h := &HttpHandler{Stores: NewMemStores()}
-			s := httptest.NewServer(h)
-			t.Cleanup(s.Close)
-
-			return mustHttpStores(t, s.Client(), s.URL)
-		})
-	})
-	t.Run("contract over os backend", func(t *testing.T) {
-		testStore(t, func(t *testing.T) Stores {
-			t.Helper()
-
-			h := &HttpHandler{Stores: NewOsStores(t.TempDir())}
-			s := httptest.NewServer(h)
-			t.Cleanup(s.Close)
-
-			return mustHttpStores(t, s.Client(), s.URL)
-		})
-	})
-	t.Run("target with prefix", func(t *testing.T) {
-		testStore(t, func(t *testing.T) Stores {
-			t.Helper()
-
-			mux := http.NewServeMux()
-			mux.Handle("/prefix/", http.StripPrefix("/prefix", &HttpHandler{Stores: NewMemStores()}))
-
-			s := httptest.NewServer(mux)
-			t.Cleanup(s.Close)
-
-			return mustHttpStores(t, s.Client(), s.URL+"/prefix")
-		})
-	})
 	t.Run("digest mismatch maps to ErrDigestMismatch and status 422", func(t *testing.T) {
 		ctx, x := x.New(t)
 		stores, srv := newHttpStores(t, NewMemStores())

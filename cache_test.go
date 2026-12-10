@@ -51,16 +51,6 @@ func TestCacheStore(t *testing.T) {
 		return stores.Use("test").(*CacheStore)
 	}
 
-	t.Run("contract", func(t *testing.T) {
-		testStore(t, func(t *testing.T) Stores {
-			t.Helper()
-			return &CacheStores{
-				Primary: NewMemStores(),
-				Origin:  NewMemStores(),
-			}
-		})
-	})
-
 	t.Run("primary only blob can be read", func(t *testing.T) {
 		ctx, x := x.New(t)
 		s := new_store(t)

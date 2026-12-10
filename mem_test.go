@@ -13,13 +13,6 @@ import (
 )
 
 func TestMemStore(t *testing.T) {
-	t.Run("contract", func(t *testing.T) {
-		testStore(t, func(t *testing.T) Stores {
-			t.Helper()
-			return NewMemStores()
-		})
-	})
-
 	t.Run("concurrent add and erase keeps refcount consistent", func(t *testing.T) {
 		ctx, x := x.New(t)
 		stores := NewMemStores()

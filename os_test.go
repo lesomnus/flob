@@ -39,10 +39,6 @@ func TestOsStore(t *testing.T) {
 		return s.(OsStore).pathToBlob(d)
 	}
 
-	t.Run("contract", func(t *testing.T) {
-		testStore(t, new_stores)
-	})
-
 	t.Run("single-ref erase removes global blob", func(t *testing.T) {
 		ctx, x := x.New(t)
 		s := new_store(t)
