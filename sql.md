@@ -53,6 +53,22 @@ PostgreSQL it takes an advisory lock for the length of its transaction, on
 SQLite each statement stands on its own. It records the layout in the meta
 table and refuses tables of a layout it does not know.
 
+### Init or Check
+
+`Init` creates, so it needs the right to. The process that migrates the
+database calls `Init`. Every other process -- one that serves without the right
+to create tables, say -- may call `Check` at start instead: it only reads the
+catalog and the meta table, takes no lock, and may run at any time, also while
+another process runs `Init`. It answers nil when every table is there and of
+the layout this build knows, and otherwise `ErrSqlNotInitialized`, naming every
+missing table or both layouts, so the process can refuse to start rather than
+fail at its first `Add`. A failure of the database or of the context is
+returned as it is, and is not `ErrSqlNotInitialized`.
+
+`Check` looks tables up where unqualified names resolve and `Init` creates
+them: on PostgreSQL through the connection's `search_path` (`to_regclass`), on
+SQLite in the main schema (`sqlite_master`), not in TEMP or attached schemas.
+
 ## Tables
 
 With the default prefix:

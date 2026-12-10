@@ -271,15 +271,70 @@ func (s *SqlStores) Init(ctx context.Context) error {
 	return nil
 }
 
+// sqlTables are the tables Init makes, by the name after the prefix.
+var sqlTables = []string{"blob", "chunk", "ref", "meta"}
+
+// Check answers whether the tables are there and of the layout this version
+// knows, without writing: no DDL, no lock, nothing a process without the right
+// to create tables could not do. It is for a process that does not migrate, to
+// refuse to start on a database nobody ran [SqlStores.Init] on, rather than
+// fail at its first Add.
+//
+// A missing table or an unknown layout is [ErrSqlNotInitialized], with every
+// missing table named or both layouts given; an error of the database or of
+// ctx is returned wrapped, and is not.
+//
+// Tables are looked up in the catalog where unqualified names resolve: on
+// PostgreSQL through the connection's search_path, as Init creates them; on
+// SQLite in the main schema, where Init creates them, not in TEMP or attached
+// ones.
+func (s *SqlStores) Check(ctx context.Context) error {
+	var missing []string
+	for _, table := range sqlTables {
+		ok, err := s.tableExists(ctx, s.prefix+table)
+		if err != nil {
+			return fmt.Errorf("sql: check: %w", err)
+		}
+		if !ok {
+			missing = append(missing, s.prefix+table)
+		}
+	}
+	if len(missing) > 0 {
+		what := "table " + missing[0] + " is"
+		if len(missing) > 1 {
+			what = "tables " + strings.Join(missing, ", ") + " are"
+		}
+		return fmt.Errorf("%w: %s missing; Init makes them", ErrSqlNotInitialized, what)
+	}
+	return s.checkSchema(ctx, s.db)
+}
+
+func (s *SqlStores) tableExists(ctx context.Context, name string) (bool, error) {
+	var found bool
+	var err error
+	if s.dialect == SqlPostgres {
+		err = s.db.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, name).Scan(&found)
+	} else {
+		err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)`, name).Scan(&found)
+	}
+	return found, err
+}
+
+// checkSchema answers whether the meta table holds the schema this version
+// knows; Init and Check both ask it.
 func (s *SqlStores) checkSchema(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }) error {
 	var v string
-	if err := q.QueryRowContext(ctx, s.bind(`SELECT v FROM {p}meta WHERE k = 'schema'`)).Scan(&v); err != nil {
-		return fmt.Errorf("sql: init: read schema: %w", err)
+	err := q.QueryRowContext(ctx, s.bind(`SELECT v FROM {p}meta WHERE k = 'schema'`)).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: %smeta holds no schema; Init writes it", ErrSqlNotInitialized, s.prefix)
+	}
+	if err != nil {
+		return fmt.Errorf("sql: read schema: %w", err)
 	}
 	if v != sqlSchema {
-		return fmt.Errorf("sql: tables under %q are of schema %q; this version knows %q", s.prefix, v, sqlSchema)
+		return fmt.Errorf("%w: tables under %q are of schema %q and this version knows schema %q", ErrSqlNotInitialized, s.prefix, v, sqlSchema)
 	}
 	return nil
 }

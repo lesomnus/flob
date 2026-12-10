@@ -135,10 +135,10 @@ type pool struct {
 	prefix string
 }
 
-// stores makes and initialises a pool. A database cfg does not name is open's;
-// on a shared one, a prefix cfg does not name is a fresh one. The tables of a
-// shared database are dropped when the test ends.
-func (b backend) stores(t *testing.T, cfg flob.SqlConfig) pool {
+// uninitialised makes a pool and does not run Init. A database cfg does not
+// name is open's; on a shared one, a prefix cfg does not name is a fresh one.
+// The tables of a shared database are dropped when the test ends.
+func (b backend) uninitialised(t *testing.T, cfg flob.SqlConfig) pool {
 	t.Helper()
 	if cfg.DB == nil {
 		cfg.DB = b.open(t)
@@ -164,10 +164,17 @@ func (b backend) stores(t *testing.T, cfg flob.SqlConfig) pool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Init(t.Context()); err != nil {
+	return pool{SqlStores: s, b: b, db: cfg.DB, prefix: cfg.TablePrefix}
+}
+
+// stores makes and initialises a pool, as uninitialised does.
+func (b backend) stores(t *testing.T, cfg flob.SqlConfig) pool {
+	t.Helper()
+	p := b.uninitialised(t, cfg)
+	if err := p.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return pool{SqlStores: s, b: b, db: cfg.DB, prefix: cfg.TablePrefix}
+	return p
 }
 
 // bind numbers the placeholders of q on PostgreSQL.

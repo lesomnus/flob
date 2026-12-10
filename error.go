@@ -17,4 +17,5 @@ var (
 	ErrInvalidDigest     = errors.New("invalid digest")
 	ErrDigestMismatch    = errors.New("digest mismatch")
 	ErrBlobTooLarge      = errors.New("blob too large")
+	ErrSqlNotInitialized = errors.New("sql tables not initialized")
 )
