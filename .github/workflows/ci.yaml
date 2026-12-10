@@ -14,6 +14,8 @@ on:
       - Dockerfile
       - go.mod
       - go.sum
+      - sqltest/go.mod
+      - sqltest/go.sum
   pull_request:
     branches:
       - main
@@ -27,6 +29,20 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: flob
+          POSTGRES_PASSWORD: flob
+          POSTGRES_DB: flob
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U flob -d flob"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v5
@@ -37,6 +53,15 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -race -short -trimpath -timeout 10m ./...
+
+      - name: Test SQL stores on SQLite and PostgreSQL
+        working-directory: sqltest
+        env:
+          GOWORK: "off"
+          FLOB_TEST_POSTGRES: postgres://flob:flob@localhost:5432/flob?sslmode=disable
+        run: |
+          go vet ./...
+          go test -race -short -trimpath -timeout 10m ./...
 
       - name: Verify standalone CLI module
         working-directory: cmd
