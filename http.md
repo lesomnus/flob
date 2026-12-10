@@ -153,6 +153,8 @@ may be reported as `0`. Use `HEAD` to obtain the authoritative size of an existi
 
 When a digest is provided in the path, it is verified against the computed digest.
 If they do not match, the server returns `422 Unprocessable Content`.
+If the backing store refuses a blob for its size (`ErrBlobTooLarge`), the server
+returns `413 Content Too Large`, which `HttpStores` maps back to `ErrBlobTooLarge`.
 
 Example request:
 

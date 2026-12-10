@@ -104,6 +104,8 @@ func (h HttpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusOK)
 			case errors.Is(err, ErrDigestMismatch):
 				http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			case errors.Is(err, ErrBlobTooLarge):
+				http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 			default:
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 			}
@@ -349,6 +351,8 @@ func (s HttpStore) Add(ctx context.Context, m Meta, r io.Reader) (Meta, error) {
 		err = nil
 	case http.StatusUnprocessableEntity:
 		err = ErrDigestMismatch
+	case http.StatusRequestEntityTooLarge:
+		err = ErrBlobTooLarge
 	case http.StatusNotFound:
 		err = ErrNotExist
 	default:
@@ -455,6 +459,8 @@ func (HttpStore) parseErr(res *http.Response) error {
 		return ErrNotExist
 	case http.StatusUnprocessableEntity:
 		return ErrDigestMismatch
+	case http.StatusRequestEntityTooLarge:
+		return ErrBlobTooLarge
 	default:
 		return fmt.Errorf("unexpected HTTP status: %s", res.Status)
 	}

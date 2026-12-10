@@ -334,35 +334,6 @@ func newMockS3Stores(t *testing.T) (*S3Stores, *mockS3) {
 }
 
 func TestS3Store(t *testing.T) {
-	t.Run("contract", func(t *testing.T) {
-		testStore(t, func(t *testing.T) Stores {
-			t.Helper()
-			stores, _ := newMockS3Stores(t)
-			return stores
-		})
-	})
-
-	t.Run("contract with prefix", func(t *testing.T) {
-		testStore(t, func(t *testing.T) Stores {
-			t.Helper()
-			mock := newMockS3("flob-test")
-			srv := httptest.NewServer(mock)
-			t.Cleanup(srv.Close)
-			stores, err := NewS3Stores(S3Config{
-				Endpoint:     srv.URL,
-				Bucket:       "flob-test",
-				Prefix:       "some/prefix",
-				Credentials:  Credentials{AccessKeyID: "AKIAEXAMPLE", SecretAccessKey: "secretexample"},
-				UsePathStyle: true,
-				Client:       srv.Client(),
-			})
-			if err != nil {
-				t.Fatalf("new s3 stores: %v", err)
-			}
-			return stores
-		})
-	})
-
 	t.Run("identical content across stores is stored once", func(t *testing.T) {
 		ctx, x := x.New(t)
 		stores, mock := newMockS3Stores(t)

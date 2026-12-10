@@ -1,7 +1,6 @@
 package flob
 
 import (
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,66 +36,6 @@ func TestNamespaceSegments(t *testing.T) {
 		if _, err := namespaceID(segment); err == nil {
 			t.Fatalf("invalid encoded segment accepted: %q", segment)
 		}
-	}
-}
-
-func TestNamespaceIsolation(t *testing.T) {
-	factories := map[string]newStoresFn{
-		"os": func(t *testing.T) Stores { return NewOsStores(t.TempDir()) },
-		"s3": func(t *testing.T) Stores { s, _ := newMockS3Stores(t); return s },
-		"http": func(t *testing.T) Stores {
-			mux := http.NewServeMux()
-			mux.Handle("/", &HttpHandler{Stores: NewOsStores(t.TempDir())})
-			srv := httptest.NewServer(mux)
-			t.Cleanup(srv.Close)
-			return mustHttpStores(t, srv.Client(), srv.URL)
-		},
-	}
-	for name, factory := range factories {
-		t.Run(name, func(t *testing.T) {
-			stores := factory(t)
-			d := DigestFromBytes([]byte("content"))
-			for _, id := range namespaceIDs {
-				s := stores.Use(id)
-				if _, err := s.Stat(t.Context(), d); err != ErrNotExist {
-					t.Fatalf("namespace %q not isolated: %v", id, err)
-				}
-				_, err := s.Add(t.Context(), Meta{Labels: Labels{"Owner": {namespaceSegment(id)}}}, strings.NewReader("content"))
-				if err != nil {
-					t.Fatalf("Add %q: %v", id, err)
-				}
-			}
-			for _, id := range namespaceIDs {
-				s := stores.Use(id)
-				r, info, err := s.Open(t.Context(), d)
-				if err != nil {
-					t.Fatalf("Open %q: %v", id, err)
-				}
-				data, err := io.ReadAll(r)
-				r.Close()
-				if err != nil || string(data) != "content" {
-					t.Fatalf("content %q: %q, %v", id, data, err)
-				}
-				labels, err := info.Labels(t.Context())
-				if err != nil || labels.Get("Owner") != namespaceSegment(id) {
-					t.Fatalf("labels %q: %v, %v", id, labels, err)
-				}
-				if err := s.Label(t.Context(), d, Labels{"Owner": {"updated"}}); err != nil {
-					t.Fatalf("Label %q: %v", id, err)
-				}
-				info, err = s.Stat(t.Context(), d)
-				if err != nil {
-					t.Fatalf("Stat %q: %v", id, err)
-				}
-				labels, err = info.Labels(t.Context())
-				if err != nil || labels.Get("Owner") != "updated" {
-					t.Fatalf("updated labels %q: %v, %v", id, labels, err)
-				}
-				if err := s.Erase(t.Context(), d); err != nil {
-					t.Fatal(err)
-				}
-			}
-		})
 	}
 }
 

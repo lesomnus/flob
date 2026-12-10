@@ -50,6 +50,11 @@ semantics (cross-store dedup, per-store visibility):
 - **`S3Stores`** — any S3-compatible bucket (AWS S3, MinIO) over plain HTTP with no
   AWS SDK dependency; blobs are deduplicated by digest key and stores are isolated
   by per-store reference markers (see [`s3.md`](./s3.md)).
+- **`SqlStores`** — SQL (PostgreSQL, SQLite), for an app that already runs a
+  database and keeps small files in it: one thing to deploy and to back up,
+  shared by every replica. Written against `database/sql` alone, with the
+  caller's `*sql.DB`; blobs are chunked into rows and limited in size, and staged
+  uploads, fills and presigned URLs are not offered (see [`sql.md`](./sql.md)).
 
 ## Read-through cache
 
@@ -179,7 +184,7 @@ outside `repos/` or the store root.
 
 ## Enumeration
 
-Memory, OS, and S3 backends expose optional `Walker` and `Namespacer`
+Memory, OS, S3, and SQL backends expose optional `Walker` and `Namespacer`
 capabilities. `Walk(ctx)` yields `Info` and errors; `Namespaces(ctx)` yields IDs
 of namespaces containing at least one valid blob reference. Calling `Use` alone
 or erasing the last blob does not leave an enumerable namespace.
@@ -209,11 +214,13 @@ the loop stops further I/O. `AsWalker` and `AsNamespacer` follow decorator
 `Unwrap` methods; cache and fallback inventories describe their primary storage,
 not a union with the origin or secondary. HTTP does not expose enumeration.
 
-A walk reads only the inventory itself: S3 lists the namespace's references and
-the OS backend reads directory entries. Their `Info` values load size and labels
-on first use, with one reference `HEAD` on S3 or one `stat` on the filesystem; S3
-takes `Added` from the listing itself. An entry removed after it was listed can
-report `ErrNotExist` from `Size`, `Added`, or `Labels`.
+A walk reads only the inventory itself: S3 lists the namespace's references,
+SQL reads its reference rows a page at a time, and the OS backend reads directory
+entries. Their `Info` values load size and labels on first use, with one
+reference `HEAD` on S3 or one `stat` on the filesystem; S3 takes `Added` from the
+listing itself, and SQL takes size and `Added` from the row and reads labels with
+one query. An entry removed after it was listed can report `ErrNotExist` from
+`Size`, `Added`, or `Labels`.
 
 ## Blob information and lazy labels
 
@@ -246,8 +253,9 @@ already holds does not change it, so a collector can leave recently added blobs
 alone. Memory records the time; the filesystem uses the digest directory's
 modification time, stamped just before the entry is published; S3 uses the
 reference marker's `Last-Modified` (whole seconds from `HEAD`, milliseconds from a
-walk's listing); HTTP carries it as `Last-Modified`. When a store cannot tell,
-`Added` returns `errors.ErrUnsupported`.
+walk's listing); SQL records the time in the reference's row; HTTP carries it as
+`Last-Modified`. When a store cannot tell, `Added` returns
+`errors.ErrUnsupported`.
 
 Each `Info` caches its first successful size, addition time, and labels loads and
 returns independent copies of labels. Failed loads can be retried, and each attempt uses the context supplied
@@ -337,8 +345,13 @@ entry is a hard link of its own.
 a schedule; flob starts no sweeper. S3 implements it too, where it matters more:
 an S3 `Erase` never deletes the shared object, for the reason
 [s3.md](s3.md#consistency--garbage-collection) gives, so without a sweep an
-erased blob stays in the bucket for as long as the bucket does. Memory releases a
-blob's bytes with its last reference and has nothing to reclaim.
+erased blob stays in the bucket for as long as the bucket does. SQL is the same:
+an `Erase` removes the reference row and touches the blob, and the chunk rows go
+at a reclaim once nothing references the blob and its last touch is older than
+`grace` -- deleting them inline would race an `Add` about to reference them (see
+[sql.md](sql.md#erase-and-reclaim)). It also removes what an `Add` wrote and
+never published. Memory releases a blob's bytes with its last reference and has
+nothing to reclaim.
 
 `grace` is the longest an `Add` may take. After a reclaim — two, on S3, at least
 `grace` apart — following the last `Erase` of a blob, no copy of its bytes remains

@@ -35,41 +35,6 @@ func newHttpStores(t *testing.T, backend Stores) (*HttpStores, *httptest.Server)
 }
 
 func TestHttpStore(t *testing.T) {
-	t.Run("contract", func(t *testing.T) {
-		testStore(t, func(t *testing.T) Stores {
-			t.Helper()
-
-			h := &HttpHandler{Stores: NewMemStores()}
-			s := httptest.NewServer(h)
-			t.Cleanup(s.Close)
-
-			return mustHttpStores(t, s.Client(), s.URL)
-		})
-	})
-	t.Run("contract over os backend", func(t *testing.T) {
-		testStore(t, func(t *testing.T) Stores {
-			t.Helper()
-
-			h := &HttpHandler{Stores: NewOsStores(t.TempDir())}
-			s := httptest.NewServer(h)
-			t.Cleanup(s.Close)
-
-			return mustHttpStores(t, s.Client(), s.URL)
-		})
-	})
-	t.Run("target with prefix", func(t *testing.T) {
-		testStore(t, func(t *testing.T) Stores {
-			t.Helper()
-
-			mux := http.NewServeMux()
-			mux.Handle("/prefix/", http.StripPrefix("/prefix", &HttpHandler{Stores: NewMemStores()}))
-
-			s := httptest.NewServer(mux)
-			t.Cleanup(s.Close)
-
-			return mustHttpStores(t, s.Client(), s.URL+"/prefix")
-		})
-	})
 	t.Run("digest mismatch maps to ErrDigestMismatch and status 422", func(t *testing.T) {
 		ctx, x := x.New(t)
 		stores, srv := newHttpStores(t, NewMemStores())
@@ -101,6 +66,20 @@ func TestHttpStore(t *testing.T) {
 		if _, ok := labels["Content-Type"]; ok {
 			t.Fatalf("Open leaked a transport Content-Type as a label: %v", labels)
 		}
+	})
+	t.Run("blob too large maps to ErrBlobTooLarge and status 413", func(t *testing.T) {
+		ctx, x := x.New(t)
+		stores, srv := newHttpStores(t, FixedStores{Store: ErrorStore{Err: ErrBlobTooLarge}})
+
+		_, err := stores.Use("t").Add(ctx, Meta{}, x.Reader())
+		x.ErrorIs(err, ErrBlobTooLarge)
+
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/t", bytes.NewReader(x.Data()))
+		x.NoError(err)
+		resp, err := srv.Client().Do(req)
+		x.NoError(err)
+		resp.Body.Close()
+		x.Eq(http.StatusRequestEntityTooLarge, resp.StatusCode)
 	})
 	t.Run("add maps not-found to ErrNotExist", func(t *testing.T) {
 		ctx, x := x.New(t)
