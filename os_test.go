@@ -1053,23 +1053,34 @@ func TestOsStagePruneAbandonedAttempts(t *testing.T) {
 	}
 }
 
+// In a bubble, because the timeout is the one thing here that is measured:
+// against the real clock, 20ms is also all the time `Begin` and the last
+// `Stat` have for their own files, and a busy machine does not always give it
+// to them. The lock is retried on a timer, so the wait is fake time and ends at
+// once, and the files are real and take no fake time at all.
 func TestOsStageOperationTimeout(t *testing.T) {
-	stores := NewOsStores(t.TempDir(), StageConfig{OperationTimeout: 20 * time.Millisecond})
-	stage := osStageTestBegin(t, stores, "t", Canonical)
-	lock := flock.New(filepath.Join(stores.root, "uploads", stage.ID(), "lock"))
-	if err := lock.Lock(); err != nil {
-		t.Fatal(err)
-	}
-	defer lock.Close()
-	if _, err := stage.Stat(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("operation timeout = %v", err)
-	}
-	if err := lock.Unlock(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := stage.Stat(t.Context()); err != nil {
-		t.Fatalf("lock not reusable after timeout: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		stores := NewOsStores(t.TempDir(), StageConfig{OperationTimeout: 20 * time.Millisecond})
+		stage := osStageTestBegin(t, stores, "t", Canonical)
+		lock := flock.New(filepath.Join(stores.root, "uploads", stage.ID(), "lock"))
+		if err := lock.Lock(); err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		start := time.Now()
+		if _, err := stage.Stat(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("operation timeout = %v", err)
+		}
+		if waited := time.Since(start); waited != 20*time.Millisecond {
+			t.Fatalf("waited %v for a held lock; want the operation timeout, 20ms", waited)
+		}
+		if err := lock.Unlock(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stage.Stat(t.Context()); err != nil {
+			t.Fatalf("lock not reusable after timeout: %v", err)
+		}
+	})
 }
 
 func TestOsLockRetry(t *testing.T) {
