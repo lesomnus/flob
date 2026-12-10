@@ -67,6 +67,20 @@ func TestHttpStore(t *testing.T) {
 			t.Fatalf("Open leaked a transport Content-Type as a label: %v", labels)
 		}
 	})
+	t.Run("blob too large maps to ErrBlobTooLarge and status 413", func(t *testing.T) {
+		ctx, x := x.New(t)
+		stores, srv := newHttpStores(t, FixedStores{Store: ErrorStore{Err: ErrBlobTooLarge}})
+
+		_, err := stores.Use("t").Add(ctx, Meta{}, x.Reader())
+		x.ErrorIs(err, ErrBlobTooLarge)
+
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/t", bytes.NewReader(x.Data()))
+		x.NoError(err)
+		resp, err := srv.Client().Do(req)
+		x.NoError(err)
+		resp.Body.Close()
+		x.Eq(http.StatusRequestEntityTooLarge, resp.StatusCode)
+	})
 	t.Run("add maps not-found to ErrNotExist", func(t *testing.T) {
 		ctx, x := x.New(t)
 		stores, _ := newHttpStores(t, FixedStores{Store: ErrorStore{Err: ErrNotExist}})

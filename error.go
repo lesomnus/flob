@@ -16,4 +16,5 @@ var (
 	ErrAlreadyExists     = errors.New("already exists")
 	ErrInvalidDigest     = errors.New("invalid digest")
 	ErrDigestMismatch    = errors.New("digest mismatch")
+	ErrBlobTooLarge      = errors.New("blob too large")
 )
