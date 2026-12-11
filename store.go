@@ -11,6 +11,7 @@ import (
 	"hash"
 	"io"
 	"iter"
+	"net/http"
 	"reflect"
 	"time"
 
@@ -127,6 +128,102 @@ func AsLinker(s Store) (Linker, bool) {
 	for s != nil {
 		if l, ok := s.(Linker); ok {
 			return l, true
+		}
+		u, ok := s.(storeUnwrapper)
+		if !ok {
+			return nil, false
+		}
+		s = u.Unwrap()
+	}
+	return nil, false
+}
+
+// PoolLinker is an optional capability for adding to a store a blob its pool
+// already holds, without its bytes passing through flob: the pool-wide sibling
+// of [Linker], for a blob that reached the pool without any store referencing
+// it, such as one a client uploaded to a URL from [UploadPresigner].
+//
+// It is weaker than [Store.Add]'s isolation, and that is why it is a separate
+// capability: a store gains a reference to a blob by knowing its digest, without
+// ever having had its bytes. A host that never calls it keeps the isolation it
+// had; a host that does must decide for itself who may claim a digest, as it
+// decides who may download one.
+type PoolLinker interface {
+	// LinkPool adds m.Digest to this store with m.Labels as its labels, when
+	// the pool holds that blob. It answers the complete [Meta], its size the
+	// pool's. A pool without the blob is [ErrNotExist]; a store that already
+	// references it is [ErrAlreadyExists] with partial metadata, its labels
+	// unchanged, as for [Linker.Link]. A positive m.Size that is not the
+	// blob's is [ErrDigestMismatch] and adds nothing; zero is any size. An
+	// invalid digest is the validation error from [Digest.Sanitize].
+	//
+	// Whether a blob no store references any more is still in the pool depends
+	// on the backend and on when its [Reclaimer] last ran; see [Reclaimer] for
+	// how long one that was never referenced is kept.
+	LinkPool(ctx context.Context, m Meta) (Meta, error)
+}
+
+// AsPoolLinker returns the first [PoolLinker] in s's decorator chain, following
+// Unwrap() Store methods, or false if none is found. CacheStore and
+// FallbackStore expose their primary store.
+func AsPoolLinker(s Store) (PoolLinker, bool) {
+	for s != nil {
+		if l, ok := s.(PoolLinker); ok {
+			return l, true
+		}
+		u, ok := s.(storeUnwrapper)
+		if !ok {
+			return nil, false
+		}
+		s = u.Unwrap()
+	}
+	return nil, false
+}
+
+// UploadPresigner is an optional capability beside [Presigner]: instead of
+// reading a blob's bytes in [Store.Add], it hands out a short-lived URL a
+// client uploads them to directly, which the backing service checks against the
+// digest. The upload adds nothing to the store; [PoolLinker.LinkPool] does,
+// once it has finished.
+type UploadPresigner interface {
+	// PresignAdd answers how a client puts the blob d, size bytes long, into
+	// the pool, valid for approximately ttl. d must be sha256.
+	//
+	// When the pool already holds d, the answer is [PresignedUpload.Pooled]
+	// with no URL: nothing needs uploading. When this store already
+	// references d, it is [ErrAlreadyExists]. When the store cannot issue an
+	// upload the service will check -- the service was not shown to check
+	// checksums, or d is not sha256, or size is over the limit of one upload
+	// -- it is [ErrPresignUnavailable], and the caller adds the blob through
+	// [Store.Add] instead.
+	PresignAdd(ctx context.Context, d Digest, size int64, ttl time.Duration) (PresignedUpload, error)
+}
+
+// PresignedUpload is the answer of [UploadPresigner.PresignAdd].
+type PresignedUpload struct {
+	// Pooled is that the pool already holds the blob: there is no URL, and
+	// nothing to upload.
+	Pooled bool
+	// Method and URL are the request the client sends the blob's bytes with,
+	// as its whole body.
+	Method string
+	URL    string
+	// Header is what the request must carry, each with exactly these values;
+	// the signature covers them.
+	Header http.Header
+}
+
+// ErrPresignUnavailable is an upload [UploadPresigner.PresignAdd] does not
+// issue; the blob can still be added through [Store.Add].
+var ErrPresignUnavailable = errors.New("presigned upload unavailable")
+
+// AsUploadPresigner returns the first [UploadPresigner] in s's decorator chain,
+// following Unwrap() Store methods, or false if none is found. CacheStore and
+// FallbackStore expose their primary store.
+func AsUploadPresigner(s Store) (UploadPresigner, bool) {
+	for s != nil {
+		if p, ok := s.(UploadPresigner); ok {
+			return p, true
 		}
 		u, ok := s.(storeUnwrapper)
 		if !ok {
@@ -322,7 +419,9 @@ func AsStageCleaner(s Stores) (StageCleaner, bool) {
 // writing its reference. A blob is reclaimed only once it has gone that long
 // unreferenced, so that one an Add is still committing is never taken from it;
 // a grace shorter than an Add can take is a grace that can lose a committed
-// blob, and zero is refused. Once Reclaim has run twice, at least grace apart,
+// blob, and zero is refused. The same holds for a blob uploaded to a URL from
+// [UploadPresigner]: [PoolLinker.LinkPool] must reference it within grace of
+// the upload, or a reclaim may take it first. Once Reclaim has run twice, at least grace apart,
 // after the last reference to a blob was erased, no copy of its bytes remains
 // in the backend -- backups are the operator's.
 //

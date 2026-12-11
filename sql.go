@@ -22,6 +22,7 @@ var (
 	_ Stores     = (*SqlStores)(nil)
 	_ Store      = (*SqlStore)(nil)
 	_ Linker     = (*SqlStore)(nil)
+	_ PoolLinker = (*SqlStore)(nil)
 	_ Walker     = (*SqlStore)(nil)
 	_ Namespacer = (*SqlStores)(nil)
 	_ Reclaimer  = (*SqlStores)(nil)
@@ -75,7 +76,7 @@ const (
 // database, PostgreSQL or SQLite, through database/sql alone: the caller opens
 // the database with the driver of its choice. See sql.md.
 //
-// It implements [Linker] and [Walker] on its stores, and [Namespacer] and
+// It implements [Linker], [PoolLinker] and [Walker] on its stores, and [Namespacer] and
 // [Reclaimer]. It does not implement [Stager], [Filler] or [Presigner].
 type SqlStores struct {
 	db          *sql.DB
@@ -165,6 +166,7 @@ type sqlQueries struct {
 	refExists, refStat, refLabels, refOpen, refSource      string
 	refInsert, refLabel, refDelete, refPage, namespacePage string
 	blobStage, blobTouchDigest, blobByDigest, blobPublish  string
+	blobSizeByDigest                                       string
 	blobTouchRef, blobDropStaged, blobExists               string
 	blobCandidates, blobReclaim                            string
 	chunkInsert, chunkRead, chunkDelete                    string
@@ -184,15 +186,16 @@ func newSqlQueries(bind func(string) string, bytesType string) sqlQueries {
 		refPage:       bind(`SELECT digest, size, added FROM {p}ref WHERE ns = ? AND digest > ? ORDER BY digest LIMIT ` + page),
 		namespacePage: bind(`SELECT DISTINCT ns FROM {p}ref WHERE ns > ? ORDER BY ns LIMIT ` + page),
 
-		blobStage:       bind(`INSERT INTO {p}blob (id, digest, size, chunk_size, touched) VALUES (?, NULL, 0, ?, ?)`),
-		blobTouchDigest: bind(`UPDATE {p}blob SET touched = ? WHERE digest = ?`),
-		blobByDigest:    bind(`SELECT id FROM {p}blob WHERE digest = ?`),
-		blobPublish:     bind(`UPDATE {p}blob SET digest = ?, size = ?, touched = ? WHERE id = ? AND digest IS NULL`),
-		blobTouchRef:    bind(`UPDATE {p}blob SET touched = ? WHERE id = (SELECT blob_id FROM {p}ref WHERE ns = ? AND digest = ?)`),
-		blobDropStaged:  bind(`DELETE FROM {p}blob WHERE id = ? AND digest IS NULL`),
-		blobExists:      bind(`SELECT 1 FROM {p}blob WHERE id = ?`),
-		blobCandidates:  bind(`SELECT b.id, b.touched FROM {p}blob b WHERE b.touched < ? AND b.id > ? AND NOT EXISTS (SELECT 1 FROM {p}ref r WHERE r.blob_id = b.id) ORDER BY b.id LIMIT ` + page),
-		blobReclaim:     bind(`DELETE FROM {p}blob WHERE id = ? AND touched < ? AND touched = ? AND NOT EXISTS (SELECT 1 FROM {p}ref WHERE blob_id = ?)`),
+		blobStage:        bind(`INSERT INTO {p}blob (id, digest, size, chunk_size, touched) VALUES (?, NULL, 0, ?, ?)`),
+		blobTouchDigest:  bind(`UPDATE {p}blob SET touched = ? WHERE digest = ?`),
+		blobByDigest:     bind(`SELECT id FROM {p}blob WHERE digest = ?`),
+		blobSizeByDigest: bind(`SELECT id, size FROM {p}blob WHERE digest = ?`),
+		blobPublish:      bind(`UPDATE {p}blob SET digest = ?, size = ?, touched = ? WHERE id = ? AND digest IS NULL`),
+		blobTouchRef:     bind(`UPDATE {p}blob SET touched = ? WHERE id = (SELECT blob_id FROM {p}ref WHERE ns = ? AND digest = ?)`),
+		blobDropStaged:   bind(`DELETE FROM {p}blob WHERE id = ? AND digest IS NULL`),
+		blobExists:       bind(`SELECT 1 FROM {p}blob WHERE id = ?`),
+		blobCandidates:   bind(`SELECT b.id, b.touched FROM {p}blob b WHERE b.touched < ? AND b.id > ? AND NOT EXISTS (SELECT 1 FROM {p}ref r WHERE r.blob_id = b.id) ORDER BY b.id LIMIT ` + page),
+		blobReclaim:      bind(`DELETE FROM {p}blob WHERE id = ? AND touched < ? AND touched = ? AND NOT EXISTS (SELECT 1 FROM {p}ref WHERE blob_id = ?)`),
 
 		// Only while the blob is still staged: a reclaim that took its row
 		// stops the upload at its next chunk. A parameter in a SELECT list
@@ -812,6 +815,73 @@ func (s *SqlStore) Link(ctx context.Context, d Digest, from Store) (Meta, error)
 		return Meta{Digest: d}, err
 	}
 	return m, nil
+}
+
+// LinkPool implements [PoolLinker]: in one transaction it touches the blob of
+// m.Digest, as publish does, so that a reclaim does not take it, and writes the
+// reference to it. A blob is in the pool until a reclaim takes it, after its
+// last reference is erased.
+//
+// This gives a store a reference to any blob in the pool whose digest it knows,
+// which [SqlStore.Add] does not: see [PoolLinker].
+func (s *SqlStore) LinkPool(ctx context.Context, m Meta) (Meta, error) {
+	if err := ctx.Err(); err != nil {
+		return Meta{}, err
+	}
+	d, err := m.Digest.Sanitize()
+	if err != nil {
+		return Meta{}, err
+	}
+	labels, err := sqlLabels(m.Labels)
+	if err != nil {
+		return Meta{Digest: d}, fmt.Errorf("labels: %w", err)
+	}
+
+	q := &s.g.q
+	now := sqlNow()
+	tx, err := s.g.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	defer tx.Rollback()
+	// The write first, as every transaction here begins (see sql.md). A store
+	// that references the blob is one whose blob is there to touch.
+	n, err := rowsAffected(tx.ExecContext(ctx, q.blobTouchDigest, now, string(d)))
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	if n == 0 {
+		return Meta{Digest: d}, ErrNotExist
+	}
+	var one int
+	err = tx.QueryRowContext(ctx, q.refExists, s.ns, string(d)).Scan(&one)
+	if err == nil {
+		return Meta{Digest: d}, ErrAlreadyExists
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Meta{Digest: d}, err
+	}
+	var (
+		blob string
+		size int64
+	)
+	if err := tx.QueryRowContext(ctx, q.blobSizeByDigest, string(d)).Scan(&blob, &size); err != nil {
+		return Meta{Digest: d}, err
+	}
+	if m.Size > 0 && m.Size != size {
+		return Meta{Digest: d}, ErrDigestMismatch
+	}
+	n, err = rowsAffected(tx.ExecContext(ctx, q.refInsert, s.ns, string(d), blob, size, labels, now))
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	if n == 0 {
+		return Meta{Digest: d}, ErrAlreadyExists
+	}
+	if err := tx.Commit(); err != nil {
+		return Meta{Digest: d}, err
+	}
+	return Meta{Digest: d, Labels: cloneLabels(m.Labels), Size: size}, nil
 }
 
 type sqlRef struct {

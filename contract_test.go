@@ -109,6 +109,19 @@ func TestLinkStore(t *testing.T) {
 	}
 }
 
+func TestPoolLinkStore(t *testing.T) {
+	factories := map[string]flobtest.NewStores{
+		"memory": func(t *testing.T) flob.Stores { return flob.NewMemStores() },
+		"os":     func(t *testing.T) flob.Stores { return flob.NewOsStores(t.TempDir()) },
+		"s3":     func(t *testing.T) flob.Stores { return flob.NewMockS3Stores(t) },
+	}
+	for name, newStores := range factories {
+		t.Run(name, func(t *testing.T) {
+			flobtest.PoolLink(t, newStores)
+		})
+	}
+}
+
 func walkTestFactories() map[string]flobtest.NewStores {
 	return map[string]flobtest.NewStores{
 		"memory": func(t *testing.T) flob.Stores { return flob.NewMemStores() },

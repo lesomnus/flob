@@ -115,6 +115,51 @@ origin-only blobs cannot be linked through them. Decorator policies on `Add`
 (such as `AllowDuplicates`) do not change `Link` behavior. HTTP does not expose a
 link endpoint or `Linker` capability.
 
+## Upload straight to the bucket
+
+A server that keeps blobs in S3 need not carry their bytes. `PresignOpen`
+(`Presigner`) answers a URL a client downloads a blob from; `PresignAdd`
+(`UploadPresigner`, S3 only) answers one it uploads a blob to, after the server
+has admitted the request:
+
+```go
+store := stores.Use(namespace)
+up, ok := flob.AsUploadPresigner(store)
+if !ok {
+    // Add as usual.
+}
+upload, err := up.PresignAdd(ctx, digest, size, 15*time.Minute)
+switch {
+case errors.Is(err, flob.ErrPresignUnavailable):
+    // Add as usual.
+case err != nil:
+    return err
+case upload.Pooled:
+    // The pool has it: nothing to upload.
+default:
+    // The client sends upload.Method to upload.URL with upload.Header.
+}
+// Once the client has uploaded:
+linker, _ := flob.AsPoolLinker(store)
+meta, err := linker.LinkPool(ctx, flob.Meta{Digest: digest, Size: size, Labels: labels})
+```
+
+The URL is a single `PUT` of the blob, signed over its SHA-256 and its length,
+so the service refuses any other bytes under the digest's key; it is only issued
+where the service was shown to check that (see [s3.md](s3.md#presigned-upload)).
+The upload adds nothing to the store. `PoolLinker.LinkPool` does: it adds to a
+store a blob its pool already holds, without its bytes passing through flob.
+Memory, OS, S3 and SQL implement it.
+
+**`LinkPool` is weaker than `Add`'s isolation:** a store gains a reference to a
+blob by knowing its digest, without ever having had its bytes. It is a capability
+of its own for that reason, and a host that never calls it keeps the isolation
+it had. A blob the pool does not hold is `ErrNotExist`; one the store already
+references is `ErrAlreadyExists`, its labels unchanged; a size that is not the
+blob's is `ErrDigestMismatch`. An uploaded blob no store references is taken by
+a reclaim like any other, so `LinkPool` must follow the upload within the
+reclaim's `grace`. HTTP exposes neither.
+
 ## Adopt a file into the filesystem store
 
 `OsStore.Adopt` publishes a file that is already on the store's filesystem,
@@ -353,7 +398,8 @@ at a reclaim once nothing references the blob and its last touch is older than
 never published. Memory releases a blob's bytes with its last reference and has
 nothing to reclaim.
 
-`grace` is the longest an `Add` may take. After a reclaim — two, on S3, at least
+`grace` is the longest an `Add` may take, and the longest a presigned upload
+may wait for its `LinkPool`. After a reclaim — two, on S3, at least
 `grace` apart — following the last `Erase` of a blob, no copy of its bytes remains
 in the backend; backups are the operator's.
 

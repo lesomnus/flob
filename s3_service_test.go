@@ -1,0 +1,329 @@
+package flob
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// s3ServiceEnv names an S3-compatible service to test against, as
+// http(s)://<access key>:<secret key>@<host:port>/<bucket>, addressed
+// path-style. The tests that need it skip when it is not set. Each run works
+// under a prefix of its own and removes what it wrote.
+const s3ServiceEnv = "FLOB_TEST_S3"
+
+// serviceS3Stores is a pool on the service in s3ServiceEnv, under prefix, with
+// its requests sent to endpoint instead when it is not empty.
+func serviceS3Stores(t *testing.T, prefix, endpoint string, mode S3DirectAdd, now func() time.Time) *S3Stores {
+	t.Helper()
+	raw := os.Getenv(s3ServiceEnv)
+	if raw == "" {
+		t.Skip(s3ServiceEnv + " is not set")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		t.Fatalf("%s: want http(s)://key:secret@host/bucket", s3ServiceEnv)
+	}
+	secret, _ := u.User.Password()
+	if endpoint == "" {
+		endpoint = u.Scheme + "://" + u.Host
+	}
+	stores, err := NewS3Stores(S3Config{
+		Endpoint:       endpoint,
+		PublicEndpoint: u.Scheme + "://" + u.Host,
+		Bucket:         strings.Trim(u.Path, "/"),
+		Prefix:         prefix,
+		Credentials:    Credentials{AccessKeyID: u.User.Username(), SecretAccessKey: secret},
+		UsePathStyle:   true,
+		DirectAdd:      mode,
+		Stage:          StageConfig{now: now},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stores
+}
+
+func serviceS3Prefix(t *testing.T) string {
+	var b [6]byte
+	rand.Read(b[:])
+	return "flob-test-" + hex.EncodeToString(b[:]) + "/"
+}
+
+// cleanUp removes everything under the pool's prefix.
+func (s *S3Stores) cleanUp(t *testing.T) {
+	t.Cleanup(func() {
+		// t.Context is canceled by the time cleanups run.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		var keys []string
+		for entry, err := range s.listRefs(ctx, s.prefix, "") {
+			if err != nil {
+				t.Errorf("list for clean up: %v", err)
+				return
+			}
+			keys = append(keys, entry.Key)
+		}
+		for _, key := range keys {
+			if err := s.deleteKey(ctx, key); err != nil {
+				t.Errorf("clean up %s: %v", key, err)
+			}
+		}
+	})
+}
+
+// sendUpload sends body to up with header, and answers the status and the
+// start of what the service said.
+func sendUpload(t *testing.T, up PresignedUpload, header http.Header, body string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), up.Method, up.URL, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, values := range header {
+		if strings.EqualFold(name, "Content-Length") {
+			n, err := strconv.ParseInt(values[0], 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.ContentLength = n
+			continue
+		}
+		req.Header[name] = values
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		// A service may close the connection on a body longer than the
+		// length it was told.
+		return 0, err.Error()
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+	return res.StatusCode, string(b)
+}
+
+func TestS3PresignAddService(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	now := func() time.Time { return time.Unix(0, clock.Load()) }
+	prefix := serviceS3Prefix(t)
+	stores := serviceS3Stores(t, prefix, "", S3DirectAddProbe, now)
+	stores.cleanUp(t)
+
+	const content = "uploaded straight to the service"
+	d := DigestFromBytes([]byte(content))
+	size := int64(len(content))
+	other := strings.ToUpper(content)
+	s := stores.Use("ns")
+
+	blobThere := func() bool {
+		ok, err := stores.exists(t.Context(), stores.blobKey(d))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+
+	up, err := s.(UploadPresigner).PresignAdd(t.Context(), d, size, time.Minute)
+	if err != nil {
+		t.Fatalf("presign add: %v", err)
+	}
+	t.Logf("issued with X-Amz-SignedHeaders=%s", must(url.Parse(up.URL)).Query().Get("X-Amz-SignedHeaders"))
+
+	with := func(name, value string) http.Header {
+		h := up.Header.Clone()
+		if value == "" {
+			h.Del(name)
+		} else {
+			h.Set(name, value)
+		}
+		return h
+	}
+	otherSum := sha256.Sum256([]byte(other))
+	for _, c := range []struct {
+		name   string
+		header http.Header
+		body   string
+	}{
+		{"other bytes of the same length", up.Header, other},
+		{"other bytes with their own checksum", with("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(otherSum[:])), other},
+		{"other bytes without the checksum", with("X-Amz-Checksum-Sha256", ""), other},
+		{"fewer bytes, length to match", with("Content-Length", strconv.FormatInt(size-1, 10)), content[:size-1]},
+		{"more bytes, length to match", with("Content-Length", strconv.FormatInt(size+1, 10)), content + "!"},
+		{"another content type", with("Content-Type", "text/html"), content},
+		{"metadata of its own", with("X-Amz-Meta-Owner", "client"), content},
+	} {
+		status, said := sendUpload(t, up, c.header, c.body)
+		t.Logf("%s: %d %s", c.name, status, firstLine(said))
+		if status/100 == 2 {
+			t.Errorf("%s: stored (%d)", c.name, status)
+		}
+		if blobThere() {
+			t.Fatalf("%s: something is at the key", c.name)
+		}
+	}
+
+	status, said := sendUpload(t, up, up.Header, content)
+	t.Logf("the right bytes: %d %s", status, firstLine(said))
+	if status != http.StatusOK || !blobThere() {
+		t.Fatalf("the right bytes: %d", status)
+	}
+	status, said = sendUpload(t, up, up.Header, content)
+	t.Logf("the same PUT again: %d %s", status, firstLine(said))
+	if status != http.StatusPreconditionFailed {
+		t.Errorf("the same PUT again = %d; want 412", status)
+	}
+
+	if _, err := s.Stat(t.Context(), d); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("stat before LinkPool = %v; want ErrNotExist", err)
+	}
+	m, err := s.(PoolLinker).LinkPool(t.Context(), Meta{Digest: d, Size: size})
+	if err != nil || m.Size != size {
+		t.Fatalf("link pool = %+v, %v", m, err)
+	}
+	info, err := s.Stat(t.Context(), d)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if got, _ := info.Size(t.Context()); got != size {
+		t.Fatalf("stat size = %d", got)
+	}
+	r, _, err := s.Open(t.Context(), d)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	got, err := io.ReadAll(r)
+	r.Close()
+	if err != nil || string(got) != content {
+		t.Fatalf("open read %q, %v", got, err)
+	}
+	loc, pm, err := s.(Presigner).PresignOpen(t.Context(), d, time.Minute)
+	if err != nil || pm.Size != size {
+		t.Fatalf("presign open = %+v, %v", pm, err)
+	}
+	res, err := http.Get(loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	t.Logf("after LinkPool: Stat size %d, Open read %d bytes, presigned GET %d %q with Content-Type %q", size, len(content), res.StatusCode, got, res.Header.Get("Content-Type"))
+	if res.StatusCode != http.StatusOK || string(got) != content {
+		t.Fatalf("presigned GET = %d %q", res.StatusCode, got)
+	}
+	if up, err := stores.Use("other").(UploadPresigner).PresignAdd(t.Context(), d, size, time.Minute); err != nil || !up.Pooled {
+		t.Fatalf("presign add of a pooled blob = %+v, %v", up, err)
+	}
+
+	t.Run("reclaim", func(t *testing.T) {
+		const content = "uploaded and never referenced"
+		d := DigestFromBytes([]byte(content))
+		up, err := stores.Use("ns").(UploadPresigner).PresignAdd(t.Context(), d, int64(len(content)), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status, said := sendUpload(t, up, up.Header, content); status != http.StatusOK {
+			t.Fatalf("PUT = %d %s", status, said)
+		}
+		there := func(key string) bool {
+			ok, err := stores.exists(t.Context(), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ok
+		}
+		const grace = time.Hour
+		clock.Add(int64(grace - time.Minute))
+		if _, err := stores.Reclaim(t.Context(), grace); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("reclaim %s after the upload, grace %s: blob/ %v, trash/ %v", grace-time.Minute, grace, there(stores.blobKey(d)), there(stores.trashKey(d)))
+		if !there(stores.blobKey(d)) {
+			t.Fatal("reclaimed within the grace")
+		}
+		clock.Add(int64(2 * time.Minute))
+		if _, err := stores.Reclaim(t.Context(), grace); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("reclaim %s after the upload: blob/ %v, trash/ %v", grace+time.Minute, there(stores.blobKey(d)), there(stores.trashKey(d)))
+		if there(stores.blobKey(d)) || !there(stores.trashKey(d)) {
+			t.Fatal("not put aside past the grace")
+		}
+		if _, err := stores.Use("ns").(PoolLinker).LinkPool(t.Context(), Meta{Digest: d}); !errors.Is(err, ErrNotExist) {
+			t.Fatalf("link pool of a blob put aside = %v; want ErrNotExist", err)
+		}
+		clock.Add(int64(grace + time.Minute))
+		n, err := stores.Reclaim(t.Context(), grace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("next reclaim, %s later: removed %d; blob/ %v, trash/ %v", grace+time.Minute, n, there(stores.blobKey(d)), there(stores.trashKey(d)))
+		if n != 1 || there(stores.trashKey(d)) || there(stores.blobKey(d)) {
+			t.Fatal("not removed")
+		}
+	})
+
+	t.Run("no URL from a store whose probe failed", func(t *testing.T) {
+		// Between the store and the service, a proxy drops the checksum the
+		// probe's PUTs carry: the service is not shown to check it.
+		target, err := url.Parse(stores.scheme + "://" + stores.host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		var stripped atomic.Int32
+		inner := proxy.Director
+		proxy.Director = func(r *http.Request) {
+			inner(r)
+			if r.Header.Get("X-Amz-Checksum-Sha256") != "" {
+				r.Header.Del("X-Amz-Checksum-Sha256")
+				stripped.Add(1)
+			}
+		}
+		srv := httptest.NewServer(proxy)
+		// Closed after the clean up below, which goes through it.
+		t.Cleanup(srv.Close)
+		prefix := serviceS3Prefix(t)
+		blind := serviceS3Stores(t, prefix, srv.URL, S3DirectAddProbe, nil)
+		blind.cleanUp(t)
+		up, err := blind.Use("ns").(UploadPresigner).PresignAdd(t.Context(), DigestFromBytes([]byte("never uploaded")), 14, time.Minute)
+		t.Logf("probe through the proxy (%d checksums dropped): %+v, %v", stripped.Load(), up, err)
+		if !errors.Is(err, ErrPresignUnavailable) {
+			t.Fatalf("presign add = %+v, %v; want ErrPresignUnavailable", up, err)
+		}
+	})
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+// firstLine is the error code of an S3 error document, or the start of s.
+func firstLine(s string) string {
+	if _, rest, ok := strings.Cut(s, "<Code>"); ok {
+		code, _, _ := strings.Cut(rest, "</Code>")
+		return code
+	}
+	s, _, _ = strings.Cut(strings.TrimSpace(s), "\n")
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}

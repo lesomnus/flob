@@ -357,6 +357,54 @@ func (s *MemStore) Link(ctx context.Context, d Digest, from Store) (Meta, error)
 	return m, nil
 }
 
+var _ PoolLinker = (*MemStore)(nil)
+
+// LinkPool implements [PoolLinker]. A memory pool holds a blob only while some
+// store references it: its bytes go with the last reference.
+//
+// This gives a store a reference to any blob in the pool whose digest it knows,
+// which [MemStore.Add] does not: see [PoolLinker].
+func (s *MemStore) LinkPool(ctx context.Context, m Meta) (Meta, error) {
+	if err := ctx.Err(); err != nil {
+		return Meta{}, err
+	}
+	d, err := m.Digest.Sanitize()
+	if err != nil {
+		return Meta{}, err
+	}
+	v, ok := s.g.bs.Load(d)
+	if !ok {
+		return Meta{Digest: d}, ErrNotExist
+	}
+	b := v.(*memBlob)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// The last Erase drops refs to zero under this lock as it removes the
+	// blob, so a blob at zero is gone.
+	if b.refs == 0 {
+		return Meta{Digest: d}, ErrNotExist
+	}
+	if _, ok := s.es.Load(d); ok {
+		return Meta{Digest: d}, ErrAlreadyExists
+	}
+	size := int64(len(b.data))
+	if m.Size > 0 && m.Size != size {
+		return Meta{Digest: d}, ErrDigestMismatch
+	}
+	m = Meta{Digest: d, Labels: cloneLabels(m.Labels), Size: size}
+	e := &memEntry{blob: b}
+	e.added.Store(time.Now().UnixNano())
+	if m.Labels != nil {
+		labels := cloneLabels(m.Labels)
+		e.labels.Store(&labels)
+	}
+	if _, loaded := s.es.LoadOrStore(d, e); loaded {
+		return Meta{Digest: d}, ErrAlreadyExists
+	}
+	b.refs++
+	return m, nil
+}
+
 var _ Walker = (*MemStore)(nil)
 var _ Namespacer = (*MemStores)(nil)
 
