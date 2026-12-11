@@ -765,6 +765,92 @@ func (s OsStore) Link(ctx context.Context, d Digest, from Store) (Meta, error) {
 	return m.Clone(), nil
 }
 
+var _ PoolLinker = OsStore{}
+
+// LinkPool implements [PoolLinker]: under the blob's lock, it hard-links the
+// pool's copy in share/ into a new entry, as Add does when share/ has it,
+// without reading the bytes. share/ holds a blob while some namespace links it,
+// and after its last Erase only when that Erase could not remove it, until
+// [OsStores.Reclaim] does.
+//
+// This gives a store a reference to any blob in the pool whose digest it knows,
+// which [OsStore.Add] does not: see [PoolLinker].
+func (s OsStore) LinkPool(ctx context.Context, m Meta) (Meta, error) {
+	if err := ctx.Err(); err != nil {
+		return Meta{}, err
+	}
+	d, err := m.Digest.Sanitize()
+	if err != nil {
+		return Meta{}, err
+	}
+	unlock, err := s.lockBlob(ctx, d)
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	defer unlock(ctx)
+
+	if err := s.checkDup(s.pathToRepo(d, "blob")); err != nil {
+		return Meta{Digest: d}, err
+	}
+	pd := s.pathToBlob(d)
+	fi, err := os.Lstat(pd)
+	if errors.Is(err, os.ErrNotExist) {
+		return Meta{Digest: d}, ErrNotExist
+	}
+	if err != nil {
+		return Meta{Digest: d}, fmt.Errorf("stat blob: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return Meta{Digest: d}, fmt.Errorf("blob %s in the pool is not a regular file", d)
+	}
+	if m.Size > 0 && m.Size != fi.Size() {
+		return Meta{Digest: d}, ErrDigestMismatch
+	}
+	m = Meta{Digest: d, Labels: cloneLabels(m.Labels), Size: fi.Size()}
+
+	stageRoot, err := s.ensureStagePath()
+	if err != nil {
+		return Meta{Digest: d}, fmt.Errorf("ensure stage path: %w", err)
+	}
+	stage, err := os.MkdirTemp(stageRoot, "link-*")
+	if err != nil {
+		return Meta{Digest: d}, fmt.Errorf("create link stage: %w", err)
+	}
+	defer os.RemoveAll(stage)
+
+	labels, err := os.Create(filepath.Join(stage, "labels"))
+	if err != nil {
+		return Meta{Digest: d}, fmt.Errorf("create labels: %w", err)
+	}
+	if err := writeLabels(labels, m.Labels); err != nil {
+		labels.Close()
+		return Meta{Digest: d}, fmt.Errorf("write labels: %w", err)
+	}
+	if err := labels.Close(); err != nil {
+		return Meta{Digest: d}, fmt.Errorf("close labels: %w", err)
+	}
+	if err := os.Link(pd, filepath.Join(stage, "blob")); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Meta{Digest: d}, ErrNotExist
+		}
+		return Meta{Digest: d}, fmt.Errorf("link pool blob: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return Meta{Digest: d}, err
+	}
+	destination := s.pathToRepo(d)
+	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+		return Meta{Digest: d}, fmt.Errorf("mkdir destination: %w", err)
+	}
+	if err := stampEntry(stage); err != nil {
+		return Meta{Digest: d}, err
+	}
+	if err := s.moveStageToRepo(stage, destination); err != nil {
+		return Meta{Digest: d}, err
+	}
+	return m.Clone(), nil
+}
+
 // AdoptOptions configures [OsStore.Adopt].
 type AdoptOptions struct {
 	// Added stamps the entry, for [Info.Added]; zero is now. A migration

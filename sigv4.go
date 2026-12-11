@@ -206,6 +206,15 @@ const presignMaxExpiry = 7 * 24 * time.Hour
 // credentials' lifetime, since the URL stops working with them, then clamped to
 // [1s, presignMaxExpiry].
 func (s signer) presignQuery(ctx context.Context, method, canonicalURI, host string, expires time.Duration) (string, error) {
+	return s.presignQueryHeaders(ctx, method, canonicalURI, host, nil, expires)
+}
+
+// presignQueryHeaders is [signer.presignQuery] that also signs headers, keyed
+// by their lowercase names: the URL is then valid only for a request that
+// sends each of them with exactly that value, which is how a presigned upload
+// binds its body's checksum and length. host is always signed and may not be
+// among them.
+func (s signer) presignQueryHeaders(ctx context.Context, method, canonicalURI, host string, headers map[string]string, expires time.Duration) (string, error) {
 	t := s.now().UTC()
 	creds, err := s.retrieve(ctx, t)
 	if err != nil {
@@ -224,12 +233,32 @@ func (s signer) presignQuery(ctx context.Context, method, canonicalURI, host str
 		expires = presignMaxExpiry
 	}
 
+	names := []string{"host"}
+	values := map[string]string{"host": host}
+	for name, value := range headers {
+		name = strings.ToLower(name)
+		if name == "host" {
+			return "", fmt.Errorf("s3: presign: host is signed already")
+		}
+		names = append(names, name)
+		values[name] = value
+	}
+	sort.Strings(names)
+	var canonicalHeaders strings.Builder
+	for _, name := range names {
+		canonicalHeaders.WriteString(name)
+		canonicalHeaders.WriteByte(':')
+		canonicalHeaders.WriteString(canonicalHeaderValue(values[name]))
+		canonicalHeaders.WriteByte('\n')
+	}
+	signedHeaders := strings.Join(names, ";")
+
 	q := url.Values{}
 	q.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
 	q.Set("X-Amz-Credential", creds.AccessKeyID+"/"+scope)
 	q.Set("X-Amz-Date", amzDate)
 	q.Set("X-Amz-Expires", strconv.FormatInt(int64(expires.Seconds()), 10))
-	q.Set("X-Amz-SignedHeaders", "host")
+	q.Set("X-Amz-SignedHeaders", signedHeaders)
 	if creds.SessionToken != "" {
 		q.Set("X-Amz-Security-Token", creds.SessionToken)
 	}
@@ -239,8 +268,8 @@ func (s signer) presignQuery(ctx context.Context, method, canonicalURI, host str
 		method,
 		canonicalURI,
 		canonicalQueryString,
-		"host:" + host + "\n",
-		"host",
+		canonicalHeaders.String(),
+		signedHeaders,
 		unsignedPayload,
 	}, "\n")
 

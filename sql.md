@@ -120,6 +120,12 @@ asks it to.
 - **`Label`** replaces the labels and moves the time the reference was added.
 - **`Link`** writes a reference to a blob another store of the same database
   and table prefix references, with a copy of its labels, in one transaction.
+- **`LinkPool`** (`PoolLinker`) writes a reference to a blob the pool holds,
+  whichever store added it, touching the blob in the same transaction as `Add`
+  does. A blob is held until a reclaim takes it after its last reference is
+  erased. It gives a store a reference by **knowing a digest**, without its
+  bytes, which `Add` never does: weaker isolation, for a host that asks for it
+  (see the [README](README.md#upload-straight-to-the-bucket)).
 - **`Walk`** and **`Namespaces`** read a page of 256 rows at a time and yield it
   only once the page's rows are closed, so a loop body may call the store, even
   on a pool of one connection.

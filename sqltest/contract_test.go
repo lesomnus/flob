@@ -24,6 +24,7 @@ func TestContract(t *testing.T) {
 			for name, run := range map[string]func(*testing.T, flobtest.NewStores){
 				"store":                    flobtest.Store,
 				"link":                     flobtest.Link,
+				"pool link":                flobtest.PoolLink,
 				"walk":                     flobtest.Walk,
 				"namespaces":               flobtest.Namespaces,
 				"enumeration cancellation": flobtest.EnumerationCancellation,

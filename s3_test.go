@@ -3,8 +3,10 @@ package flob
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,13 +32,19 @@ import (
 // mockS3 is a minimal in-memory S3-compatible server: enough of PUT/HEAD/GET/
 // DELETE and ListObjectsV2 (path-style) to exercise the S3 store. It mimics S3's
 // lowercasing of user metadata keys so the round-trip through the real HTTP client
-// is faithful. Signatures are accepted without verification (the SigV4 algorithm
-// is pinned separately by the AWS reference vectors in sigv4_test.go). PUT payload
+// is faithful. Header signatures are accepted without verification (the SigV4
+// algorithm is pinned separately by the AWS reference vectors in sigv4_test.go);
+// a presigned URL's is verified as S3 does, against the headers the request
+// actually carries, with secret (see [mockS3.verifyPresigned]). PUT payload
 // hashes are verified against the bytes received, as required by S3, unless the
 // payload is UNSIGNED-PAYLOAD; so is x-amz-checksum-sha256, unless
 // ignoreChecksum is set to act like a service that does not know the header.
 type mockS3 struct {
 	bucket string
+	// secret verifies presigned URLs; empty accepts them unverified.
+	secret string
+	// now, if set, is the clock presigned URLs expire by.
+	now func() time.Time
 
 	ignoreChecksum bool
 	// putHook, if set, may answer a PUT with the status it returns instead of
@@ -57,10 +66,96 @@ type mockObject struct {
 	data     []byte
 	modified time.Time
 	meta     map[string]string // lowercased x-amz-meta-* name -> value
+	// What the PUT said, served back as S3 does.
+	contentType, contentEncoding string
 }
 
 func newMockS3(bucket string) *mockS3 {
-	return &mockS3{bucket: bucket, objects: map[string]mockObject{}, uploads: map[string]*mockMultipart{}}
+	return &mockS3{bucket: bucket, secret: "secretexample", objects: map[string]mockObject{}, uploads: map[string]*mockMultipart{}}
+}
+
+// verifyPresigned answers the status S3 refuses a presigned request with, or 0:
+// 403 when the signature is not of this request -- its method, path, query and
+// the signed headers' values as sent, content-length included -- or when the
+// URL has expired, or when it carries an x-amz-* header it did not sign.
+func (m *mockS3) verifyPresigned(r *http.Request) (int, string) {
+	if m.secret == "" {
+		return 0, ""
+	}
+	q := r.URL.Query()
+	signed := strings.Split(q.Get("X-Amz-SignedHeaders"), ";")
+	if !slices.Contains(signed, "host") {
+		return http.StatusForbidden, "host is not signed"
+	}
+	for name := range r.Header {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "x-amz-") && !slices.Contains(signed, lower) {
+			return http.StatusForbidden, "There were headers present in the request which were not signed: " + lower
+		}
+	}
+	var canonicalHeaders strings.Builder
+	for _, name := range signed {
+		var value string
+		switch name {
+		case "host":
+			value = r.Host
+		case "content-length":
+			if r.ContentLength < 0 {
+				return http.StatusForbidden, "content-length is signed but not sent"
+			}
+			value = strconv.FormatInt(r.ContentLength, 10)
+		default:
+			values := r.Header.Values(name)
+			if len(values) == 0 {
+				return http.StatusForbidden, name + " is signed but not sent"
+			}
+			value = strings.Join(values, ",")
+		}
+		canonicalHeaders.WriteString(name + ":" + canonicalHeaderValue(value) + "\n")
+	}
+
+	date, err := time.Parse("20060102T150405Z", q.Get("X-Amz-Date"))
+	if err != nil {
+		return http.StatusForbidden, "bad X-Amz-Date"
+	}
+	now := time.Now
+	if m.now != nil {
+		now = m.now
+	}
+	expires, err := strconv.Atoi(q.Get("X-Amz-Expires"))
+	if err != nil || now().After(date.Add(time.Duration(expires)*time.Second)) {
+		return http.StatusForbidden, "Request has expired"
+	}
+	scope := strings.SplitN(q.Get("X-Amz-Credential"), "/", 2)
+	if len(scope) != 2 {
+		return http.StatusForbidden, "bad X-Amz-Credential"
+	}
+	region := strings.Split(scope[1], "/")
+	if len(region) != 4 {
+		return http.StatusForbidden, "bad X-Amz-Credential"
+	}
+
+	unsigned := url.Values{}
+	for k, vs := range q {
+		if k != "X-Amz-Signature" {
+			unsigned[k] = vs
+		}
+	}
+	canonicalRequest := strings.Join([]string{
+		r.Method,
+		awsURIEncode(r.URL.Path, false),
+		canonicalQuery(unsigned),
+		canonicalHeaders.String(),
+		strings.Join(signed, ";"),
+		unsignedPayload,
+	}, "\n")
+	stringToSign := strings.Join([]string{"AWS4-HMAC-SHA256", q.Get("X-Amz-Date"), scope[1], hexSHA256([]byte(canonicalRequest))}, "\n")
+	key := signer{region: region[1], service: region[2]}.signingKey(Credentials{SecretAccessKey: m.secret}, region[0])
+	want := hex.EncodeToString(hmacSHA256(key, stringToSign))
+	if !hmac.Equal([]byte(want), []byte(q.Get("X-Amz-Signature"))) {
+		return http.StatusForbidden, "SignatureDoesNotMatch"
+	}
+	return 0, ""
 }
 
 func (m *mockS3) count() int {
@@ -88,6 +183,17 @@ func (m *mockS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if bucket != m.bucket {
 		http.Error(w, "NoSuchBucket", http.StatusNotFound)
 		return
+	}
+	presigned := r.URL.Query().Has("X-Amz-Signature")
+	if presigned {
+		if status, msg := m.verifyPresigned(r); status != 0 {
+			http.Error(w, msg, status)
+			return
+		}
+		// A presigned request's payload is unsigned, whether it says so or not.
+		if r.Header.Get("X-Amz-Content-Sha256") == "" {
+			r.Header.Set("X-Amz-Content-Sha256", unsignedPayload)
+		}
 	}
 
 	if r.URL.Query().Has("uploads") || r.URL.Query().Has("uploadId") {
@@ -183,7 +289,7 @@ func (m *mockS3) put(w http.ResponseWriter, r *http.Request, key string) {
 			return
 		}
 	}
-	m.objects[key] = mockObject{data: data, meta: meta, modified: time.Now()}
+	m.objects[key] = mockObject{data: data, meta: meta, modified: time.Now(), contentType: r.Header.Get("Content-Type"), contentEncoding: r.Header.Get("Content-Encoding")}
 	m.mu.Unlock()
 
 	w.Header().Set("ETag", fmt.Sprintf(`"%x"`, sha256.Sum256(data)))
@@ -247,6 +353,12 @@ func (m *mockS3) getOrHead(w http.ResponseWriter, r *http.Request, key string, b
 	}
 	h.Set("ETag", fmt.Sprintf(`"%x"`, sha256.Sum256(obj.data)))
 	h.Set("Content-Type", "application/octet-stream")
+	if obj.contentType != "" {
+		h.Set("Content-Type", obj.contentType)
+	}
+	if obj.contentEncoding != "" {
+		h.Set("Content-Encoding", obj.contentEncoding)
+	}
 	h.Set("Last-Modified", obj.modified.UTC().Format(http.TimeFormat))
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(obj.data))
 }
@@ -1144,10 +1256,11 @@ func TestS3StoreLazyMissingAndReplacement(t *testing.T) {
 }
 
 func TestHttpStoreLazyPresignedS3Redirect(t *testing.T) {
-	stores, _ := newMockS3Stores(t)
+	stores, mock := newMockS3Stores(t)
 	var now atomic.Int64
 	now.Store(time.Date(2026, 9, 13, 12, 0, 0, 0, time.UTC).Unix())
 	stores.signer.now = func() time.Time { return time.Unix(now.Load(), 0) }
+	mock.now = stores.signer.now
 	const content = "0123456789abcdefghijklmnopqrstuvwxyz"
 	m, err := stores.Use("t").Add(t.Context(), Meta{}, strings.NewReader(content))
 	if err != nil {

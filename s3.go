@@ -46,9 +46,11 @@ import (
 )
 
 var (
-	_ Stores    = (*S3Stores)(nil)
-	_ Store     = (*S3Store)(nil)
-	_ Presigner = (*S3Store)(nil)
+	_ Stores          = (*S3Stores)(nil)
+	_ Store           = (*S3Store)(nil)
+	_ Presigner       = (*S3Store)(nil)
+	_ UploadPresigner = (*S3Store)(nil)
+	_ PoolLinker      = (*S3Store)(nil)
 )
 
 // metaSizeKey is the reserved x-amz-meta suffix that records a blob's size on the
@@ -251,6 +253,13 @@ func (s *S3Stores) refPrefix(id string) string {
 // uses the public endpoint so the URL is reachable directly by clients, and it
 // signs the exact host+path the client will request.
 func (s *S3Stores) presignGet(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	return s.presign(ctx, http.MethodGet, key, nil, ttl)
+}
+
+// presign builds a presigned URL for method on an in-bucket key, valid for
+// ttl, as [S3Stores.presignGet] does, signing header as well: the request is
+// refused unless it carries each of them with exactly its value.
+func (s *S3Stores) presign(ctx context.Context, method, key string, header http.Header, ttl time.Duration) (string, error) {
 	scheme, host := s.pubScheme, s.pubHost
 	rawPath := "/" + key
 	if s.pathStyle {
@@ -258,8 +267,15 @@ func (s *S3Stores) presignGet(ctx context.Context, key string, ttl time.Duration
 	} else {
 		host = s.bucket + "." + host
 	}
+	var signed map[string]string
+	if len(header) > 0 {
+		signed = make(map[string]string, len(header))
+		for name, values := range header {
+			signed[strings.ToLower(name)] = strings.Join(values, ",")
+		}
+	}
 	canonicalURI := awsURIEncode(rawPath, false)
-	query, err := s.signer.presignQuery(ctx, http.MethodGet, canonicalURI, host, ttl)
+	query, err := s.signer.presignQueryHeaders(ctx, method, canonicalURI, host, signed, ttl)
 	if err != nil {
 		return "", err
 	}
@@ -828,6 +844,138 @@ func (s *S3Store) PresignOpen(ctx context.Context, d Digest, ttl time.Duration) 
 		return "", Meta{}, err
 	}
 	return loc, Meta{Digest: d, Size: size, Labels: labels}, nil
+}
+
+// s3PutLimit is the largest object one PUT stores, on AWS S3 and MinIO alike.
+const s3PutLimit = 5 << 30
+
+// PresignAdd implements [UploadPresigner]: a presigned PUT of blob/<algo>/<hex>
+// from [S3Config.PublicEndpoint], whose signature covers x-amz-checksum-sha256
+// (d, in base64), content-length (size), content-type and If-None-Match: *.
+// The service refuses other bytes, or more or fewer of them, under the digest's
+// key, and a PUT onto a blob already there; a client that is answered 412 has
+// been beaten to the upload, which is done. One PUT, so no multipart: a
+// multipart object's checksum is of its parts' checksums, not of its content.
+//
+// It is issued only where the service was shown to check the checksum, as
+// [S3DirectAdd] decides for Add: [S3DirectAddAlways], or [S3DirectAddProbe]
+// once the probe passed. A probe that has not run runs here first; while one
+// runs elsewhere, or once one failed, or with [S3DirectAddNever], the answer is
+// [ErrPresignUnavailable].
+//
+// The upload writes no reference: [S3Store.LinkPool] does, and must within the
+// reclaim's grace of the upload (see [Reclaimer]).
+func (s *S3Store) PresignAdd(ctx context.Context, d Digest, size int64, ttl time.Duration) (PresignedUpload, error) {
+	d, err := d.Sanitize()
+	if err != nil {
+		return PresignedUpload{}, err
+	}
+	if d.Algorithm() != digest.SHA256 {
+		return PresignedUpload{}, fmt.Errorf("%w: %s is not sha256", ErrPresignUnavailable, d.Algorithm())
+	}
+	if size < 0 {
+		return PresignedUpload{}, fmt.Errorf("s3: presign add: negative size %d", size)
+	}
+	if size > s3PutLimit {
+		return PresignedUpload{}, fmt.Errorf("%w: %d bytes is more than one PUT takes", ErrPresignUnavailable, size)
+	}
+
+	g := s.stores
+	if !g.streams(ctx) {
+		return PresignedUpload{}, fmt.Errorf("%w: the service was not shown to check x-amz-checksum-sha256", ErrPresignUnavailable)
+	}
+	if ok, err := g.exists(ctx, g.refKey(d, s.id)); err != nil {
+		return PresignedUpload{}, err
+	} else if ok {
+		return PresignedUpload{}, ErrAlreadyExists
+	}
+	// blob/ only: a blob in trash/ is not one to link to (see LinkPool), and
+	// an upload puts it back in blob/.
+	if ok, err := g.exists(ctx, g.blobKey(d)); err != nil {
+		return PresignedUpload{}, err
+	} else if ok {
+		return PresignedUpload{Pooled: true}, nil
+	}
+
+	sum, err := hex.DecodeString(d.Encoded())
+	if err != nil {
+		return PresignedUpload{}, err
+	}
+	header := http.Header{}
+	header.Set("Content-Length", strconv.FormatInt(size, 10))
+	// Signed so the client cannot choose how the bucket serves the bytes to
+	// everyone a PresignOpen sends there.
+	header.Set("Content-Type", "application/octet-stream")
+	header.Set("If-None-Match", "*")
+	header.Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(sum))
+	loc, err := g.presign(ctx, http.MethodPut, g.blobKey(d), header, ttl)
+	if err != nil {
+		return PresignedUpload{}, err
+	}
+	return PresignedUpload{Method: http.MethodPut, URL: loc, Header: header}, nil
+}
+
+// LinkPool implements [PoolLinker]: HEAD refs/<store>/... for a duplicate,
+// HEAD blob/... for the blob and its size, then a conditional PUT of the
+// reference as Add writes it.
+//
+// Only blob/ counts, not trash/: a blob a reclaim has put aside is taken for
+// good by the next sweep unless a reference written before it was put aside
+// reads it, and a reference written now, after, may be one that sweep does not
+// see. [ErrNotExist] then, and the blob is uploaded again. A blob stored with a
+// Content-Encoding, which [S3Store.Open] would not read, is refused too.
+//
+// This gives a store a reference to any blob in the bucket whose digest it
+// knows, which [S3Store.Add] does not: see [PoolLinker].
+func (s *S3Store) LinkPool(ctx context.Context, m Meta) (Meta, error) {
+	if err := ctx.Err(); err != nil {
+		return Meta{}, err
+	}
+	d, err := m.Digest.Sanitize()
+	if err != nil {
+		return Meta{}, err
+	}
+	g := s.stores
+	if ok, err := g.exists(ctx, g.refKey(d, s.id)); err != nil {
+		return Meta{Digest: d}, err
+	} else if ok {
+		return Meta{Digest: d}, ErrAlreadyExists
+	}
+
+	res, err := g.head(ctx, g.blobKey(d))
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	size, plain := res.ContentLength, identityResponse(res)
+	res.Body.Close()
+	if size < 0 || !plain {
+		return Meta{Digest: d}, fmt.Errorf("s3: blob %s is not stored as its plain bytes", d)
+	}
+	if m.Size > 0 && m.Size != size {
+		return Meta{Digest: d}, ErrDigestMismatch
+	}
+
+	m = Meta{Digest: d, Labels: m.Labels, Size: size}
+	req, err := g.newRequest(ctx, http.MethodPut, g.refKey(d, s.id), nil, nil)
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	req.ContentLength = 0
+	req.Header.Set("If-None-Match", "*")
+	setLabelMeta(req.Header, m.Labels)
+	req.Header.Set(metaPrefix+metaSizeKey, strconv.FormatInt(size, 10))
+	res, err = g.send(req, emptyPayloadHash)
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusPreconditionFailed {
+		return Meta{Digest: d}, ErrAlreadyExists
+	}
+	if res.StatusCode/100 != 2 {
+		return Meta{Digest: d}, statusError("link pool ref", res)
+	}
+	return m.Clone(), nil
 }
 
 func (s *S3Store) Label(ctx context.Context, d Digest, labels Labels) error {
