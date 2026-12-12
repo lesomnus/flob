@@ -2,6 +2,7 @@ package flob
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1145,4 +1146,220 @@ func TestOsLockRetry(t *testing.T) {
 			}
 		})
 	})
+}
+
+// osSynced records what the store syncs, and what each sync found: whether
+// the blob was in share/ yet and whether the entry was in its repository.
+type osSynced struct {
+	mu    sync.Mutex
+	paths []string
+	at    map[string][2]bool
+}
+
+func recordOsSyncs(t *testing.T, s OsStore, d Digest) *osSynced {
+	t.Helper()
+	r := &osSynced{at: map[string][2]bool{}}
+	inner := osSync
+	osSync = func(f *os.File) error {
+		_, shared := os.Lstat(s.pathToBlob(d))
+		_, entry := os.Lstat(s.pathToRepo(d, "blob"))
+		r.mu.Lock()
+		rel, _ := filepath.Rel(s.root, f.Name())
+		r.paths = append(r.paths, rel)
+		r.at[rel] = [2]bool{shared == nil, entry == nil}
+		r.mu.Unlock()
+		return inner(f)
+	}
+	t.Cleanup(func() { osSync = inner })
+	return r
+}
+
+// find answers the first synced path that matches, and what it found.
+func (r *osSynced) find(match func(string) bool) (string, [2]bool, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, p := range r.paths {
+		if match(p) {
+			return p, r.at[p], true
+		}
+	}
+	return "", [2]bool{}, false
+}
+
+func (r *osSynced) has(p string) bool {
+	_, _, ok := r.find(func(q string) bool { return q == p })
+	return ok
+}
+
+// TestOsSyncsWhatItPublishes holds that an Add syncs its staged bytes before
+// share/ or a store names them, and the directories that gain a name; and
+// Label, Link, LinkPool and Adopt their labels and directories (flob#64).
+func TestOsSyncsWhatItPublishes(t *testing.T) {
+	ctx := context.Background()
+	content := "durable before it is named"
+	d := DigestFromBytes([]byte(content))
+	staged := func(name string) func(string) bool {
+		return func(p string) bool {
+			return strings.HasPrefix(p, "stage"+string(filepath.Separator)) && filepath.Base(p) == name
+		}
+	}
+	rel := func(s OsStore, p string) string {
+		r, err := filepath.Rel(s.root, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	t.Run("add", func(t *testing.T) {
+		s := NewOsStores(t.TempDir()).Use("a").(OsStore)
+		r := recordOsSyncs(t, s, d)
+		if _, err := s.Add(ctx, Meta{Labels: Labels{"K": {"v"}}}, strings.NewReader(content)); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("synced: %q", r.paths)
+
+		if p, at, ok := r.find(staged("blob")); !ok {
+			t.Error("the staged blob was not synced")
+		} else if at[0] || at[1] {
+			t.Errorf("%s synced after it was named: in share/ %v, in the repository %v", p, at[0], at[1])
+		}
+		if _, at, ok := r.find(staged("labels")); !ok {
+			t.Error("the staged labels were not synced")
+		} else if at[1] {
+			t.Error("the labels were synced after the entry was published")
+		}
+		pr := filepath.Dir(s.pathToRepo(d, "blob"))
+		if _, at, ok := r.find(func(p string) bool {
+			return filepath.Dir(p) == "stage" && !strings.HasPrefix(filepath.Base(p), "flob-")
+		}); !ok {
+			t.Error("the staged directory was not synced")
+		} else if at[1] {
+			t.Error("the staged directory was synced after it was moved")
+		}
+		if _, at, ok := r.find(func(p string) bool { return p == rel(s, filepath.Dir(pr)) }); !ok {
+			t.Error("the directory that gained the entry was not synced")
+		} else if !at[1] {
+			t.Error("the directory that gained the entry was synced before it gained it")
+		}
+		// Each directory the Add created, in the one that gained it.
+		for p := filepath.Dir(filepath.Dir(pr)); p != filepath.Dir(s.root); p = filepath.Dir(p) {
+			if !r.has(rel(s, p)) {
+				t.Errorf("%s gained a directory and was not synced", rel(s, p))
+			}
+		}
+	})
+
+	t.Run("label", func(t *testing.T) {
+		s := NewOsStores(t.TempDir()).Use("a").(OsStore)
+		if _, err := s.Add(ctx, Meta{}, strings.NewReader(content)); err != nil {
+			t.Fatal(err)
+		}
+		r := recordOsSyncs(t, s, d)
+		if err := s.Label(ctx, d, Labels{"K": {"v"}}); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("synced: %q", r.paths)
+		if _, _, ok := r.find(func(p string) bool { return filepath.Dir(p) == "stage" }); !ok {
+			t.Error("the labels were not synced before they were moved")
+		}
+		if !r.has(rel(s, filepath.Dir(s.pathToRepo(d, "labels")))) {
+			t.Error("the entry that gained the labels was not synced")
+		}
+	})
+
+	for _, c := range []struct {
+		name string
+		do   func(t *testing.T, stores OsStores, b OsStore) error
+	}{
+		{"link", func(t *testing.T, stores OsStores, b OsStore) error {
+			_, err := b.Link(ctx, d, stores.Use("a"))
+			return err
+		}},
+		{"link pool", func(t *testing.T, stores OsStores, b OsStore) error {
+			_, err := b.LinkPool(ctx, Meta{Digest: d})
+			return err
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stores := NewOsStores(t.TempDir())
+			if _, err := stores.Use("a").Add(ctx, Meta{}, strings.NewReader(content)); err != nil {
+				t.Fatal(err)
+			}
+			b := stores.Use("b").(OsStore)
+			r := recordOsSyncs(t, b, d)
+			if err := c.do(t, stores, b); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("synced: %q", r.paths)
+			if _, _, ok := r.find(staged("labels")); !ok {
+				t.Error("the staged labels were not synced")
+			}
+			if _, at, ok := r.find(func(p string) bool { return filepath.Dir(p) == "stage" }); !ok || at[1] {
+				t.Errorf("the staged directory synced before it was moved: %v", ok)
+			}
+			if _, at, ok := r.find(func(p string) bool { return p == rel(b, filepath.Dir(b.pathToRepo(d))) }); !ok || !at[1] {
+				t.Errorf("the directory that gained the entry synced after it gained it: %v", ok)
+			}
+		})
+	}
+
+	t.Run("adopt", func(t *testing.T) {
+		root := t.TempDir()
+		source := filepath.Join(root, "outside")
+		if err := os.WriteFile(source, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s := NewOsStores(root).Use("a").(OsStore)
+		r := recordOsSyncs(t, s, d)
+		if _, err := s.Adopt(ctx, Meta{Digest: d}, source, AdoptOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("synced: %q", r.paths)
+		if _, at, ok := r.find(staged("blob")); !ok || at[0] || at[1] {
+			t.Errorf("the adopted file was not synced before it was named: %v %v", ok, at)
+		}
+	})
+
+	t.Run("not when told not to", func(t *testing.T) {
+		stores := NewOsStores(t.TempDir()).WithoutSync()
+		s := stores.Use("a").(OsStore)
+		r := recordOsSyncs(t, s, d)
+		if _, err := s.Add(ctx, Meta{}, strings.NewReader(content)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Label(ctx, d, Labels{"K": {"v"}}); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.paths) != 0 {
+			t.Errorf("synced %q", r.paths)
+		}
+	})
+}
+
+// BenchmarkOsAdd adds small blobs of distinct content, with the syncs that
+// make each Add durable and without them.
+func BenchmarkOsAdd(b *testing.B) {
+	for _, c := range []struct {
+		name   string
+		noSync bool
+	}{{"sync", false}, {"nosync", true}} {
+		for _, size := range []int{1 << 10, 64 << 10} {
+			b.Run(fmt.Sprintf("%s/%dKiB", c.name, size>>10), func(b *testing.B) {
+				stores := NewOsStores(b.TempDir())
+				if c.noSync {
+					stores = stores.WithoutSync()
+				}
+				s := stores.Use("a")
+				content := make([]byte, size)
+				b.SetBytes(int64(size))
+				for i := 0; b.Loop(); i++ {
+					copy(content, fmt.Sprintf("%016d", i))
+					if _, err := s.Add(context.Background(), Meta{}, bytes.NewReader(content)); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
 }
