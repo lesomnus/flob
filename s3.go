@@ -377,6 +377,15 @@ func (s *S3Stores) putObject(ctx context.Context, key string, body io.Reader, si
 		return nil, err
 	}
 	req.ContentLength = size
+	if size == 0 && req.Body != nil && req.Body != http.NoBody {
+		// net/http reads a zero ContentLength with a body other than NoBody
+		// as a length it does not know and sends a PUT chunked, which S3
+		// and MinIO refuse with 411. Nothing is to be read: send NoBody, so
+		// that Content-Length: 0 goes out, and close body as the transport
+		// would have.
+		req.Body.Close()
+		req.Body, req.GetBody = http.NoBody, nil
+	}
 	if checksum != nil {
 		req.Header.Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(checksum))
 	}

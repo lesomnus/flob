@@ -308,6 +308,54 @@ func TestS3PresignAddService(t *testing.T) {
 	})
 }
 
+// TestS3EmptyBlobService adds a blob of no bytes to the service on each path an
+// Add takes, and stages one, and reads each back.
+func TestS3EmptyBlobService(t *testing.T) {
+	empty := DigestFromBytes(nil)
+	for _, c := range []struct {
+		name string
+		mode S3DirectAdd
+		meta Meta
+	}{
+		{"no digest", S3DirectAddProbe, Meta{}},
+		{"digest, probe", S3DirectAddProbe, Meta{Digest: empty}},
+		{"digest, always direct", S3DirectAddAlways, Meta{Digest: empty}},
+		{"digest, never direct", S3DirectAddNever, Meta{Digest: empty}},
+		{"staged", S3DirectAddProbe, Meta{}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stores := serviceS3Stores(t, serviceS3Prefix(t), "", c.mode, nil)
+			stores.cleanUp(t)
+			s := stores.Use("ns")
+			var (
+				m   Meta
+				err error
+			)
+			if c.name == "staged" {
+				var st Stage
+				if st, err = s.(*S3Store).Begin(t.Context(), Canonical); err != nil {
+					t.Fatal(err)
+				}
+				m, err = st.Commit(t.Context(), c.meta)
+			} else {
+				m, err = s.Add(t.Context(), c.meta, strings.NewReader(""))
+			}
+			if err != nil || m.Digest != empty || m.Size != 0 {
+				t.Fatalf("add = %+v, %v", m, err)
+			}
+			r, _, err := s.Open(t.Context(), empty)
+			if err != nil {
+				t.Fatalf("open = %v", err)
+			}
+			got, err := io.ReadAll(r)
+			r.Close()
+			if err != nil || len(got) != 0 {
+				t.Fatalf("read %q, %v", got, err)
+			}
+		})
+	}
+}
+
 func must[T any](v T, err error) T {
 	if err != nil {
 		panic(err)
