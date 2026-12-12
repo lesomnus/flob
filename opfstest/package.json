@@ -1,0 +1,12 @@
+{
+  "name": "flob-opfstest",
+  "private": true,
+  "description": "Runs flob's js/wasm tests in a dedicated worker of headless Chromium",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "playwright-core": "1.62.1"
+  }
+}

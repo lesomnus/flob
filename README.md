@@ -55,6 +55,11 @@ semantics (cross-store dedup, per-store visibility):
   shared by every replica. Written against `database/sql` alone, with the
   caller's `*sql.DB`; blobs are chunked into rows and limited in size, and staged
   uploads, fills and presigned URLs are not offered (see [`sql.md`](./sql.md)).
+- **`OpfsStores`** — the browser's Origin Private File System, for a server
+  compiled to `js/wasm` that runs in a dedicated worker (`js && wasm` builds
+  only). The S3 store's layout without hard links: the bytes once, a record
+  under the digest written after them, and a reference marker per store; one
+  opener holds the directory at a time (see [`opfs.md`](./opfs.md)).
 
 ## Read-through cache
 
@@ -396,7 +401,10 @@ at a reclaim once nothing references the blob and its last touch is older than
 `grace` -- deleting them inline would race an `Add` about to reference them (see
 [sql.md](sql.md#erase-and-reclaim)). It also removes what an `Add` wrote and
 never published. Memory releases a blob's bytes with its last reference and has
-nothing to reclaim.
+nothing to reclaim. OPFS removes the bytes with the last reference too, since
+one opener owns the directory; its reclaim, and its opening, sweep what a
+worker terminated in the middle of an `Add` or an `Erase` left (see
+[opfs.md](opfs.md#one-owner)).
 
 `grace` is the longest an `Add` may take, and the longest a presigned upload
 may wait for its `LinkPool`. After a reclaim — two, on S3, at least

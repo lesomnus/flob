@@ -14,6 +14,7 @@ on:
       - Dockerfile
       - go.mod
       - go.sum
+      - opfstest/**
       - sqltest/go.mod
       - sqltest/go.sum
   pull_request:
@@ -78,6 +79,38 @@ jobs:
           go work init . ./cmd
           go vet ./cmd/...
           go test -short -trimpath -timeout 10m ./cmd/...
+
+  # The OPFS store runs only in a dedicated worker of a browser: its tests are
+  # the js/wasm test binary, run by opfstest/run.mjs in headless Chromium.
+  opfs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: opfstest/package-lock.json
+      - name: Install the runner and Chromium
+        working-directory: opfstest
+        run: |
+          npm ci
+          npx playwright-core install --with-deps --only-shell chromium
+      - name: Vet for js/wasm
+        env:
+          GOOS: js
+          GOARCH: wasm
+        run: go vet ./...
+      - name: Test the OPFS store in a worker of headless Chromium
+        env:
+          GOOS: js
+          GOARCH: wasm
+        run: go test -exec "node $PWD/opfstest/run.mjs" -run Opfs -v -trimpath -timeout 10m .
 
   build:
     needs: test
