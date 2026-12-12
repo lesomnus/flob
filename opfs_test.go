@@ -133,8 +133,8 @@ func opfsRawBlobs(t *testing.T, path string) (blobs []Digest, loose []string) {
 			if !ok {
 				continue
 			}
-			var b opfsBlob
-			if _, ok := opfsLast(opfsRawRead(t, dir, name), &b); !ok {
+			b, _, ok := opfsLast[opfsBlob](opfsRawRead(t, dir, name))
+			if !ok {
 				continue
 			}
 			named[b.Data] = true
@@ -470,12 +470,229 @@ func TestOpfsLast(t *testing.T) {
 		{`{"size":-1,"data":"00000000000000000000000000000000"}` + "\n", 54, 0, false},
 		{`{"size":1,"data":"0000"}` + "\n", 25, 0, false},
 	} {
-		var b opfsBlob
-		end, ok := opfsLast([]byte(c.content), &b)
+		b, end, ok := opfsLast[opfsBlob]([]byte(c.content))
 		if end != c.end || ok != c.ok || ok && b.Size != c.size {
 			t.Errorf("%q: %d, %v, %v", c.content, end, ok, b)
 		}
 	}
+
+	// A later line that is complete JSON but no valid record leaves nothing
+	// of itself in the record taken.
+	taken := `{"added":"2026-12-12T08:09:10Z","size":7}` + "\n"
+	for _, rejected := range []string{
+		`{"labels":{"K":["leak"]}}`,
+		`{"added":"2026-12-12T08:15:00Z","size":-1,"labels":{"K":["leak"]}}`,
+		`{"added":"not a time","size":8,"labels":{"K":["leak"]}}`,
+	} {
+		r, _, ok := opfsLast[opfsRef]([]byte(taken + rejected + "\n"))
+		if !ok || r.Size != 7 || r.Labels != nil {
+			t.Errorf("%s after a valid line: %v, %+v", rejected, ok, r)
+		}
+	}
+}
+
+// TestOpfsRejectedLineLeaksNothing reads a marker whose last line is complete
+// JSON but no valid record: the labels are those of the line before.
+func TestOpfsRejectedLineLeaksNothing(t *testing.T) {
+	ctx := t.Context()
+	path := opfsTestDir(t)
+	stores := openOpfsStores(t, path)
+	m, err := stores.Use("a").Add(ctx, Meta{}, strings.NewReader("content"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stores.Close()
+
+	dir := opfsRaw(t, path, "refs", "a", "sha256")
+	content := opfsRawRead(t, dir, m.Digest.Encoded())
+	content = append(content, `{"added":"2026-12-12T08:15:00Z","size":-1,"labels":{"K":["leak"]}}`+"\n"...)
+	if err := opfsWriteFile(dir, m.Digest.Encoded(), content); err != nil {
+		t.Fatal(err)
+	}
+
+	stores = openOpfsStores(t, path)
+	if labels := opfsLabels(t, stores.Use("a"), m.Digest); len(labels) != 0 {
+		t.Fatalf("labels = %v; want none", labels)
+	}
+}
+
+// TestOpfsDirectoryAtRecord damages a directory with a directory where a
+// record file should be, and a file where a directory should be, each of
+// which reads as absent (opfs.md); the store removes neither.
+func TestOpfsDirectoryAtRecord(t *testing.T) {
+	ctx := t.Context()
+	absent := func(t *testing.T, s Store, d Digest) {
+		t.Helper()
+		if _, err := s.Stat(ctx, d); !errors.Is(err, ErrNotExist) {
+			t.Errorf("Stat = %v; want ErrNotExist", err)
+		}
+		if r, _, err := s.Open(ctx, d); !errors.Is(err, ErrNotExist) {
+			if err == nil {
+				r.Close()
+			}
+			t.Errorf("Open = %v; want ErrNotExist", err)
+		}
+		if err := s.Label(ctx, d, Labels{"K": {"v"}}); !errors.Is(err, ErrNotExist) {
+			t.Errorf("Label = %v; want ErrNotExist", err)
+		}
+		for info, err := range s.(Walker).Walk(ctx) {
+			if err != nil {
+				t.Errorf("Walk: %v", err)
+			} else if info.Digest() == d {
+				t.Errorf("Walk yields %s", d)
+			}
+		}
+	}
+	isDir := func(t *testing.T, dir js.Value, name string) {
+		t.Helper()
+		if _, err := opfsDir(dir, name, false); err != nil {
+			t.Errorf("%s is no longer a directory: %v", name, err)
+		}
+	}
+
+	t.Run("marker", func(t *testing.T) {
+		path := opfsTestDir(t)
+		stores := openOpfsStores(t, path)
+		m, err := stores.Use("b").Add(ctx, Meta{}, strings.NewReader("content"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Store a has its directories, and a directory where its marker for
+		// the blob would be, with something in it.
+		if _, err := stores.Use("a").Add(ctx, Meta{}, strings.NewReader("other")); err != nil {
+			t.Fatal(err)
+		}
+		stores.Close()
+		dir := opfsRaw(t, path, "refs", "a", "sha256")
+		sub, err := opfsDir(dir, m.Digest.Encoded(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := opfsWriteFile(sub, "x", []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+
+		stores = openOpfsStores(t, path)
+		s := stores.Use("a")
+		absent(t, s, m.Digest)
+		if err := s.Erase(ctx, m.Digest); err != nil {
+			t.Errorf("Erase = %v; want nil", err)
+		}
+		if err := stores.Use("b").Erase(ctx, m.Digest); err != nil {
+			t.Errorf("Erase of b's = %v", err)
+		}
+		if _, err := stores.Reclaim(ctx, time.Minute); err != nil {
+			t.Errorf("Reclaim = %v", err)
+		}
+		stores.Close()
+		isDir(t, dir, m.Digest.Encoded())
+		if blobs, _ := opfsRawBlobs(t, path); len(blobs) != 1 {
+			t.Errorf("blobs = %v; want the other one only", blobs)
+		}
+	})
+
+	t.Run("blob record", func(t *testing.T) {
+		path := opfsTestDir(t)
+		stores := openOpfsStores(t, path)
+		s := stores.Use("a")
+		m, err := s.Add(ctx, Meta{}, strings.NewReader("content"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stores.Close()
+		dir := opfsRaw(t, path, "blob", "sha256")
+		if err := opfsRemove(dir, m.Digest.Encoded()); err != nil {
+			t.Fatal(err)
+		}
+		sub, err := opfsDir(dir, m.Digest.Encoded(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := opfsWriteFile(sub, "x", []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Opening sweeps the marker, whose blob has no record.
+		stores = openOpfsStores(t, path)
+		s = stores.Use("a")
+		absent(t, s, m.Digest)
+		if _, err := s.(PoolLinker).LinkPool(ctx, Meta{Digest: m.Digest}); !errors.Is(err, ErrNotExist) {
+			t.Errorf("LinkPool = %v; want ErrNotExist", err)
+		}
+		if err := s.Erase(ctx, m.Digest); err != nil {
+			t.Errorf("Erase = %v; want nil", err)
+		}
+		if _, err := stores.Reclaim(ctx, time.Minute); err != nil {
+			t.Errorf("Reclaim = %v", err)
+		}
+		stores.Close()
+		isDir(t, dir, m.Digest.Encoded())
+		if names := opfsRawNames(t, opfsRaw(t, path, "refs", "a", "sha256")); len(names) != 0 {
+			t.Errorf("markers left: %v", names)
+		}
+	})
+
+	t.Run("blob record, damaged while open", func(t *testing.T) {
+		path := opfsTestDir(t)
+		stores := openOpfsStores(t, path)
+		s := stores.Use("a")
+		m, err := s.Add(ctx, Meta{}, strings.NewReader("content"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := opfsRaw(t, path, "blob", "sha256")
+		if err := opfsRemove(dir, m.Digest.Encoded()); err != nil {
+			t.Fatal(err)
+		}
+		sub, err := opfsDir(dir, m.Digest.Encoded(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := opfsWriteFile(sub, "x", []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+
+		// The marker is still there; the blob it names reads as absent.
+		if r, _, err := s.Open(ctx, m.Digest); !errors.Is(err, ErrNotExist) {
+			if err == nil {
+				r.Close()
+			}
+			t.Errorf("Open = %v; want ErrNotExist", err)
+		}
+		// Erasing the last reference drops the blob's record: a directory
+		// is not one, and stays.
+		if err := s.Erase(ctx, m.Digest); err != nil {
+			t.Errorf("Erase = %v; want nil", err)
+		}
+		if _, err := s.Stat(ctx, m.Digest); !errors.Is(err, ErrNotExist) {
+			t.Errorf("Stat after Erase = %v; want ErrNotExist", err)
+		}
+		stores.Close()
+		isDir(t, dir, m.Digest.Encoded())
+	})
+
+	t.Run("file where a directory should be", func(t *testing.T) {
+		path := opfsTestDir(t)
+		stores := openOpfsStores(t, path)
+		m, err := stores.Use("b").Add(ctx, Meta{}, strings.NewReader("content"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stores.Close()
+		// Store a's namespace is a file.
+		if err := opfsWriteFile(opfsRaw(t, path, "refs"), "a", []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		stores = openOpfsStores(t, path)
+		s := stores.Use("a")
+		absent(t, s, m.Digest)
+		if err := s.Erase(ctx, m.Digest); err != nil {
+			t.Errorf("Erase = %v; want nil", err)
+		}
+		if _, err := stores.Use("b").Stat(ctx, m.Digest); err != nil {
+			t.Errorf("b's Stat = %v", err)
+		}
+	})
 }
 
 // TestOpfsReclaim takes what a terminated Add left and skips what this
