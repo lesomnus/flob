@@ -2,3 +2,4 @@ output/
 go.work
 go.work.sum
 version.g.go
+opfstest/node_modules/
