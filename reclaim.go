@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -37,6 +38,13 @@ func (s *MemStores) Reclaim(ctx context.Context, grace time.Duration) (int, erro
 // links any more -- what a crash between an Erase and its cleanup, or an Add
 // that stopped after linking it, leaves -- once it is older than grace.
 //
+// First it removes what has sat in stage/ untouched for longer than grace:
+// what a writer killed in the middle of an Add, a Link, a Label or an Adopt
+// left there. A staged directory an Add was killed in after linking its blob
+// into share/ holds a second link to the blob, which would otherwise keep it
+// from ever being taken. Those are not counted. uploads/ is left to
+// [OsStore.PruneStages].
+//
 // Under the blob's lock, which every path that links a blob holds while it
 // does, so it never takes one an Add is linking. And it cannot lose content a
 // store still has: each store's entry is a hard link of its own, and only the
@@ -53,6 +61,9 @@ func (i OsStores) Reclaim(ctx context.Context, grace time.Duration) (int, error)
 	}
 
 	before := i.stage.clock().Add(-grace)
+	if err := i.sweepStage(ctx, before); err != nil {
+		return 0, err
+	}
 	s := i.Use("").(OsStore)
 	root := filepath.Join(i.root, "share")
 
@@ -109,6 +120,69 @@ func (i OsStores) Reclaim(ctx context.Context, grace time.Duration) (int, error)
 	})
 
 	return n, err
+}
+
+// sweepStage removes each entry of stage/ last touched before before: an
+// entry's modification time, and for a directory the newest of its own and
+// those of what is directly in it, since writing a file in it does not touch
+// the directory's. An entry touched since may be an operation's still running.
+func (i OsStores) sweepStage(ctx context.Context, before time.Time) error {
+	dir := filepath.Join(i.root, "stage")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read stage: %w", err)
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		p := filepath.Join(dir, entry.Name())
+		touched, err := osTouched(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("stat stage: %w", err)
+		}
+		if !touched.Before(before) {
+			continue
+		}
+		if err := os.RemoveAll(p); err != nil {
+			return fmt.Errorf("remove stage leftover: %w", err)
+		}
+	}
+	return nil
+}
+
+// osTouched is the newest modification time of p and, when p is a directory,
+// of what is directly in it.
+func osTouched(p string) (time.Time, error) {
+	info, err := os.Lstat(p)
+	if err != nil {
+		return time.Time{}, err
+	}
+	touched := info.ModTime()
+	if !info.IsDir() {
+		return touched, nil
+	}
+	entries, err := os.ReadDir(p)
+	if err != nil {
+		return time.Time{}, err
+	}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return time.Time{}, err
+		}
+		if info.ModTime().After(touched) {
+			touched = info.ModTime()
+		}
+	}
+	return touched, nil
 }
 
 // trashKey is where [S3Stores.Reclaim] puts a blob aside before it goes.

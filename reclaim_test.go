@@ -1,11 +1,15 @@
 package flob
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -248,4 +252,143 @@ func TestOsReclaimTakesOnlyOrphans(t *testing.T) {
 			t.Fatal("a blob younger than the grace was taken")
 		}
 	})
+}
+
+// TestOsReclaimKilledAddProcessHelper is the writer TestOsReclaimTakesWhatAKilledAddLeft
+// kills: it adds a blob and stops for good once the blob is linked into share/.
+func TestOsReclaimKilledAddProcessHelper(t *testing.T) {
+	root := os.Getenv("FLOB_RECLAIM_KILLED_ADD_ROOT")
+	if root == "" {
+		return
+	}
+	osHook = func(point string) {
+		if point == "share" {
+			fmt.Println("linked")
+			time.Sleep(time.Hour)
+		}
+	}
+	NewOsStores(root).Use("a").Add(context.Background(), Meta{}, strings.NewReader(osKilledAddContent))
+	t.Fatal("the Add went on")
+}
+
+const osKilledAddContent = "added by a writer killed after linking it into share/"
+
+// TestOsReclaimTakesWhatAKilledAddLeft is flob#64: a writer killed after
+// linking its staged blob into share/ leaves the staged link in stage/, which
+// kept the blob's link count at 2, and Reclaim never took it.
+func TestOsReclaimTakesWhatAKilledAddLeft(t *testing.T) {
+	if !nlinkKnown {
+		t.Skip("link counts are not read on this platform")
+	}
+	ctx := context.Background()
+	root := t.TempDir()
+	stores := NewOsStores(root)
+	s := stores.Use("a").(OsStore)
+
+	command := exec.Command(os.Args[0], "-test.run=^TestOsReclaimKilledAddProcessHelper$")
+	command.Env = append(os.Environ(), "FLOB_RECLAIM_KILLED_ADD_ROOT="+root)
+	output, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { command.Process.Kill(); command.Wait() }()
+	if line, err := bufio.NewReader(output).ReadString('\n'); err != nil || line != "linked\n" {
+		t.Fatalf("helper = %q, %v", line, err)
+	}
+	if err := command.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	command.Wait()
+
+	d := DigestFromBytes([]byte(osKilledAddContent))
+	pd := s.pathToBlob(d)
+	if n, err := nlink(pd); err != nil || n != 2 {
+		t.Fatalf("share/ link count after the kill = %d, %v; want 2", n, err)
+	}
+	if _, err := s.Stat(ctx, d); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("Stat = %v; the Add was not to finish", err)
+	}
+	stage := filepath.Join(root, "stage")
+	left, err := os.ReadDir(stage)
+	if err != nil || len(left) == 0 {
+		t.Fatalf("stage/ = %v, %v; want what the writer left", left, err)
+	}
+
+	// Younger than the grace, it may be an Add still running.
+	if n, err := stores.Reclaim(ctx, time.Hour); err != nil || n != 0 {
+		t.Fatalf("Reclaim = %d, %v", n, err)
+	}
+	if _, err := os.Stat(pd); err != nil {
+		t.Fatalf("a blob younger than the grace was taken: %v", err)
+	}
+
+	old := time.Now().Add(-2 * time.Hour)
+	age := func(p string) {
+		t.Helper()
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, e := range left {
+		p := filepath.Join(stage, e.Name())
+		if e.IsDir() {
+			inner, err := os.ReadDir(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range inner {
+				age(filepath.Join(p, f.Name()))
+			}
+		}
+		age(p)
+	}
+
+	// What is left alone: a staged directory whose own time is old but
+	// whose file is being written, a file just written, and uploads/.
+	writing := filepath.Join(stage, "writing")
+	if err := os.Mkdir(writing, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(writing, "blob"), []byte("still being copied"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	age(writing)
+	young := filepath.Join(stage, "young")
+	if err := os.WriteFile(young, []byte("just written"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	uploads := filepath.Join(root, "uploads", "old")
+	if err := os.MkdirAll(uploads, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	age(uploads)
+
+	n, err := stores.Reclaim(ctx, time.Hour)
+	if err != nil || n != 1 {
+		t.Fatalf("Reclaim past the grace = %d, %v; want 1", n, err)
+	}
+	if _, err := os.Stat(pd); !os.IsNotExist(err) {
+		t.Fatalf("the blob the killed Add left is still in share/: %v", err)
+	}
+	for _, e := range left {
+		if _, err := os.Lstat(filepath.Join(stage, e.Name())); !os.IsNotExist(err) {
+			t.Errorf("stage/%s is still there: %v", e.Name(), err)
+		}
+	}
+	for _, p := range []string{writing, young, uploads} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("%s was taken: %v", p, err)
+		}
+	}
+
+	// The digest can be added again, and is stored once.
+	if _, err := s.Add(ctx, Meta{}, strings.NewReader(osKilledAddContent)); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, s, d); string(got) != osKilledAddContent {
+		t.Fatalf("read %q", got)
+	}
 }

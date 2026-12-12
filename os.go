@@ -33,6 +33,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -48,6 +49,9 @@ type OsStores struct {
 	root  string
 	lock  NamedLock
 	stage StageConfig
+	// noSync leaves out the syncs that make a published name durable; see
+	// [OsStores.WithoutSync].
+	noSync bool
 }
 
 func NewOsStores(root string, stage ...StageConfig) OsStores {
@@ -56,6 +60,20 @@ func NewOsStores(root string, stage ...StageConfig) OsStores {
 		cfg = stage[0]
 	}
 	return OsStores{root: root, lock: NewOsFileLocker(filepath.Join(root, "locks")), stage: cfg.normalized()}
+}
+
+// WithoutSync answers stores on the same root that do not sync what they
+// write. By default an Add, Link, LinkPool, Label or Adopt syncs the bytes and
+// labels it stages before naming them, and each directory that gains a name,
+// so that what it published outlives a power loss; that costs several syncs
+// per call, which on small blobs is most of its time. Without them, a crash of
+// the machine (not of the process) may lose what was published shortly before,
+// or leave an entry whose blob is not whole: for a cache that can fetch again,
+// or a store on a filesystem that is not kept across a reboot. Resumable
+// uploads ([OsStore.Begin]) sync either way.
+func (i OsStores) WithoutSync() OsStores {
+	i.noSync = true
+	return i
 }
 
 func (i OsStores) Root() string {
@@ -69,6 +87,7 @@ func (i OsStores) Use(id string) Store {
 		lock:      i.lock,
 		namespace: id,
 		stage:     i.stage,
+		noSync:    i.noSync,
 	}
 }
 
@@ -78,6 +97,82 @@ type OsStore struct {
 	lock      NamedLock
 	namespace string
 	stage     StageConfig
+	noSync    bool
+}
+
+// osHook, when set by a test, is called at the named points of an Add: "share"
+// once the staged blob is linked into share/.
+var osHook func(point string)
+
+// osSync makes what was written to f, or the names in the directory f, durable.
+// Tests replace it to see what is synced, and when.
+var osSync = (*os.File).Sync
+
+// syncFile syncs f, written by an Add, Link, Label or Adopt, before a name in
+// the store is given to it: a published name must not outlive a power loss
+// while its bytes do not. See [OsStores.WithoutSync].
+func (s OsStore) syncFile(f *os.File) error {
+	if s.noSync {
+		return nil
+	}
+	return osSync(f)
+}
+
+// syncDir syncs the directory at path, so that the names it gained are durable.
+func (s OsStore) syncDir(path string) error {
+	if s.noSync {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	err = osSync(f)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// syncPath syncs the file at path, opened for reading.
+func (s OsStore) syncPath(path string) error {
+	if s.noSync {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	err = osSync(f)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// mkdirAll is os.MkdirAll that also syncs the parent of each directory it
+// creates, so that an entry published below it is not lost with it.
+func (s OsStore) mkdirAll(path string) error {
+	if s.noSync {
+		return os.MkdirAll(path, 0o755)
+	}
+	if fi, err := os.Stat(path); err == nil {
+		if !fi.IsDir() {
+			return &fs.PathError{Op: "mkdir", Path: path, Err: syscall.ENOTDIR}
+		}
+		return nil
+	}
+	parent := filepath.Dir(path)
+	if parent != path {
+		if err := s.mkdirAll(parent); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(path, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	// Synced when another writer created it as well: it may not have yet.
+	return s.syncDir(parent)
 }
 
 func (s OsStore) Add(ctx context.Context, m Meta, r io.Reader) (Meta, error) {
@@ -197,6 +292,10 @@ func (s OsStore) publish(ctx context.Context, m Meta, blob io.Reader) (Meta, err
 		lf.Close()
 		return m, fmt.Errorf("write labels: %w", err)
 	}
+	if err := s.syncFile(lf); err != nil {
+		lf.Close()
+		return m, fmt.Errorf("sync labels: %w", err)
+	}
 	if err := lf.Close(); err != nil {
 		return m, fmt.Errorf("close labels: %w", err)
 	}
@@ -222,6 +321,10 @@ func (s OsStore) publish(ctx context.Context, m Meta, blob io.Reader) (Meta, err
 		if _, err := io.Copy(bf, blob); err != nil {
 			return m, fmt.Errorf("copy blob: %w", err)
 		}
+		// Durable before the pool or a store names it.
+		if err := s.syncFile(bf); err != nil {
+			return m, fmt.Errorf("sync blob: %w", err)
+		}
 
 		// Make a hard link to the global blob path.
 		if err := os.MkdirAll(filepath.Dir(pd), 0o755); err != nil {
@@ -230,11 +333,14 @@ func (s OsStore) publish(ctx context.Context, m Meta, blob io.Reader) (Meta, err
 		if err := os.Link(psb, pd); err != nil {
 			return m, fmt.Errorf("link blob to global path: %w", err)
 		}
+		if osHook != nil {
+			osHook("share")
+		}
 	}
 
 	// Now the blob is staged, so move it to the destination path atomically.
 	pr := filepath.Dir(pb)
-	if err := os.MkdirAll(filepath.Dir(pr), 0o755); err != nil {
+	if err := s.mkdirAll(filepath.Dir(pr)); err != nil {
 		return m, fmt.Errorf("mkdir repo: %w", err)
 	}
 	if err := stampEntry(ps); err != nil {
@@ -331,11 +437,20 @@ func stampEntry(dir string) error {
 // fail permanently. Because we hold the per-digest blob lock and checkDup already confirmed
 // pr has no valid blob, any pre-existing pr is orphan state we are entitled to replace: we
 // remove it and retry so the Add always succeeds.
+//
+// The names in ps are synced before it is moved, and the directory that gains pr
+// after, so that an entry that was published is still there after a crash.
 func (s OsStore) moveStageToRepo(ps, pr string) error {
+	if err := s.syncDir(ps); err != nil {
+		return fmt.Errorf("sync stage: %w", err)
+	}
 	const attempts = 5
 	var err error
 	for range attempts {
 		if err = os.Rename(ps, pr); err == nil {
+			if err := s.syncDir(filepath.Dir(pr)); err != nil {
+				return fmt.Errorf("sync repo: %w", err)
+			}
 			return nil
 		}
 		if _, statErr := os.Stat(pr); statErr != nil {
@@ -414,6 +529,9 @@ func (s OsStore) Label(ctx context.Context, d Digest, labels Labels) error {
 	if err := writeLabels(f, labels); err != nil {
 		return fmt.Errorf("write labels: %w", err)
 	}
+	if err := s.syncFile(f); err != nil {
+		return fmt.Errorf("sync labels: %w", err)
+	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close labels: %w", err)
 	}
@@ -424,6 +542,10 @@ func (s OsStore) Label(ctx context.Context, d Digest, labels Labels) error {
 			return ErrNotExist
 		}
 		return fmt.Errorf("move labels to repo: %w", err)
+	}
+	ok = true
+	if err := s.syncDir(filepath.Dir(pl)); err != nil {
+		return fmt.Errorf("sync repo: %w", err)
 	}
 
 	return nil
@@ -738,6 +860,10 @@ func (s OsStore) Link(ctx context.Context, d Digest, from Store) (Meta, error) {
 		labels.Close()
 		return m, fmt.Errorf("write labels: %w", err)
 	}
+	if err := s.syncFile(labels); err != nil {
+		labels.Close()
+		return m, fmt.Errorf("sync labels: %w", err)
+	}
 	if err := labels.Close(); err != nil {
 		return m, fmt.Errorf("close labels: %w", err)
 	}
@@ -753,7 +879,7 @@ func (s OsStore) Link(ctx context.Context, d Digest, from Store) (Meta, error) {
 		return m, err
 	}
 	destination := s.pathToRepo(d)
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+	if err := s.mkdirAll(filepath.Dir(destination)); err != nil {
 		return m, fmt.Errorf("mkdir destination: %w", err)
 	}
 	if err := stampEntry(stage); err != nil {
@@ -826,6 +952,10 @@ func (s OsStore) LinkPool(ctx context.Context, m Meta) (Meta, error) {
 		labels.Close()
 		return Meta{Digest: d}, fmt.Errorf("write labels: %w", err)
 	}
+	if err := s.syncFile(labels); err != nil {
+		labels.Close()
+		return Meta{Digest: d}, fmt.Errorf("sync labels: %w", err)
+	}
 	if err := labels.Close(); err != nil {
 		return Meta{Digest: d}, fmt.Errorf("close labels: %w", err)
 	}
@@ -839,7 +969,7 @@ func (s OsStore) LinkPool(ctx context.Context, m Meta) (Meta, error) {
 		return Meta{Digest: d}, err
 	}
 	destination := s.pathToRepo(d)
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+	if err := s.mkdirAll(filepath.Dir(destination)); err != nil {
 		return Meta{Digest: d}, fmt.Errorf("mkdir destination: %w", err)
 	}
 	if err := stampEntry(stage); err != nil {
@@ -932,6 +1062,10 @@ func (s OsStore) Adopt(ctx context.Context, m Meta, path string, opts AdoptOptio
 		labels.Close()
 		return m, fmt.Errorf("write labels: %w", err)
 	}
+	if err := s.syncFile(labels); err != nil {
+		labels.Close()
+		return m, fmt.Errorf("sync labels: %w", err)
+	}
 	if err := labels.Close(); err != nil {
 		return m, fmt.Errorf("close labels: %w", err)
 	}
@@ -966,6 +1100,10 @@ func (s OsStore) Adopt(ctx context.Context, m Meta, path string, opts AdoptOptio
 		if err := os.Rename(source, staged); err != nil {
 			return m, fmt.Errorf("stage source: %w", err)
 		}
+		// The source's writer may not have synced it.
+		if err := s.syncPath(staged); err != nil {
+			return m, fmt.Errorf("sync blob: %w", err)
+		}
 		if err := os.MkdirAll(filepath.Dir(pd), 0o755); err != nil {
 			return m, fmt.Errorf("mkdir blob dir: %w", err)
 		}
@@ -983,7 +1121,7 @@ func (s OsStore) Adopt(ctx context.Context, m Meta, path string, opts AdoptOptio
 		return m, err
 	}
 	destination := s.pathToRepo(d)
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+	if err := s.mkdirAll(filepath.Dir(destination)); err != nil {
 		return m, fmt.Errorf("mkdir destination: %w", err)
 	}
 	added := opts.Added

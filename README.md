@@ -339,6 +339,14 @@ Deduplication and reference counting are delegated to the filesystem itself:
   removes it too. No separate refcount table, and no GC sweep, is required.
 - **Atomicity** — a blob is fully assembled in `stage/` and moved into place with a single
   `os.Rename`, so a partially written entry is never observable.
+- **Durability** — before a name is given to them, the staged bytes and labels are synced,
+  and so is each directory that gains a name (the staged directory before it is moved, the
+  one it is moved into after, and the parent of each directory created on the way), so an
+  `Add`, `Link`, `LinkPool`, `Label` or `Adopt` that returned outlives a power loss. That is
+  four to six syncs per call, most of the time of an `Add` of a small blob: 1 KiB took
+  5.8 ms instead of 0.44 ms on one machine's ext4 on NVMe, 7.4 ms instead of 0.16 ms on
+  another's (`BenchmarkOsAdd`). `OsStores.WithoutSync()` leaves them out, where a crash of
+  the machine may lose what was published shortly before it.
 - **Isolation** — an `Add`/`Erase` for a given digest is serialized by a per-digest file
   lock (`locks/`), so concurrent writers of the same content do not corrupt each other.
 
@@ -386,7 +394,11 @@ reason:
 shared inode with it. What it can leave is an **orphan**: a `share/` inode no
 store links any more, after a crash between an `Erase` and its cleanup or an `Add`
 that stopped after linking it. `OsStores.Reclaim(ctx, grace)` removes those once
-they are older than `grace`. It takes each blob's lock first — every path that
+they are older than `grace`. Before that it removes what has sat in `stage/`
+untouched for longer than `grace` -- what a writer killed in the middle of an
+`Add`, a `Link`, a `Label` or an `Adopt` left, among it the staged link of a blob
+an `Add` was killed after linking into `share/`, which kept that blob's link
+count up. It takes each blob's lock first — every path that
 links a blob holds it while it does — so it never takes an inode an `Add` is
 linking, and it can never lose content a store still has, since each store's
 entry is a hard link of its own.
