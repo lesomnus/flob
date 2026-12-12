@@ -196,6 +196,14 @@ func (m *mockS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// S3 and MinIO take the length of a body they are sent up front: a PUT or
+	// POST without Content-Length (sent chunked) is 411 MissingContentLength,
+	// an empty one included.
+	if (r.Method == http.MethodPut || r.Method == http.MethodPost) && r.ContentLength < 0 {
+		http.Error(w, "MissingContentLength", http.StatusLengthRequired)
+		return
+	}
+
 	if r.URL.Query().Has("uploads") || r.URL.Query().Has("uploadId") {
 		m.multipart(w, r, key)
 		return
@@ -422,6 +430,88 @@ func (m *mockS3) list(w http.ResponseWriter, r *http.Request) {
 	page.KeyCount = len(keys)
 	w.Header().Set("Content-Type", "application/xml")
 	xml.NewEncoder(w).Encode(page)
+}
+
+// TestS3EmptyBlob adds a blob of no bytes on every path an Add can take, and
+// stages one, against a mock that, like S3 and MinIO, refuses a PUT whose
+// length is not sent.
+func TestS3EmptyBlob(t *testing.T) {
+	empty := DigestFromBytes(nil)
+	for _, c := range []struct {
+		name string
+		mode S3DirectAdd
+		meta Meta
+	}{
+		{"no digest", S3DirectAddProbe, Meta{}},
+		{"digest, probe", S3DirectAddProbe, Meta{Digest: empty}},
+		{"digest and size, always direct", S3DirectAddAlways, Meta{Digest: empty, Size: 0}},
+		{"digest, never direct", S3DirectAddNever, Meta{Digest: empty}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mock := newMockS3("flob-test")
+			var lengths []string
+			mock.putHook = func(r *http.Request) int {
+				if strings.Contains(r.URL.Path, "/blob/") {
+					lengths = append(lengths, r.Header.Get("Content-Length")+" "+strings.Join(r.TransferEncoding, ","))
+				}
+				return 0
+			}
+			srv := httptest.NewServer(mock)
+			t.Cleanup(srv.Close)
+			stores, err := NewS3Stores(S3Config{
+				Endpoint:     srv.URL,
+				Region:       "us-east-1",
+				Bucket:       "flob-test",
+				Credentials:  Credentials{AccessKeyID: "AKIAEXAMPLE", SecretAccessKey: "secretexample"},
+				UsePathStyle: true,
+				Client:       srv.Client(),
+				SpoolDir:     t.TempDir(),
+				DirectAdd:    c.mode,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := stores.Use("a")
+			m, err := s.Add(t.Context(), c.meta, bytes.NewReader(nil))
+			if err != nil {
+				t.Fatalf("add = %v", err)
+			}
+			if m.Digest != empty || m.Size != 0 {
+				t.Fatalf("add = %+v", m)
+			}
+			if !mock.has(stores.blobKey(empty)) {
+				t.Fatal("no blob stored")
+			}
+			t.Logf("PUT blob/ sent with Content-Length and Transfer-Encoding %q", lengths)
+			r, info, err := s.Open(t.Context(), empty)
+			if err != nil {
+				t.Fatalf("open = %v", err)
+			}
+			got, err := io.ReadAll(r)
+			r.Close()
+			if err != nil || len(got) != 0 {
+				t.Fatalf("read %q, %v", got, err)
+			}
+			if size, _ := info.Size(t.Context()); size != 0 {
+				t.Fatalf("size = %d", size)
+			}
+		})
+	}
+
+	t.Run("staged", func(t *testing.T) {
+		stores, mock := newMockS3Stores(t)
+		st, err := stores.Use("a").(*S3Store).Begin(t.Context(), Canonical)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := st.Commit(t.Context(), Meta{})
+		if err != nil {
+			t.Fatalf("commit = %v", err)
+		}
+		if m.Digest != empty || m.Size != 0 || !mock.has(stores.blobKey(empty)) {
+			t.Fatalf("commit = %+v", m)
+		}
+	})
 }
 
 // newMockS3Stores wires an [S3Stores] to a fresh in-memory mock server.
