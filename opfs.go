@@ -259,55 +259,68 @@ func opfsLine(v any) []byte {
 	return b.Bytes()
 }
 
-// opfsLast decodes into v the last line of content that is terminated by a
-// newline and holds a valid record, and answers where the complete lines end.
-// Whatever follows the last newline is a line whose writing was cut short.
-func opfsLast[T interface{ valid() bool }](content []byte, v T) (end int, ok bool) {
+// opfsLast answers the last line of content that is terminated by a newline
+// and holds a valid record, and where the complete lines end. Whatever follows
+// the last newline is a line whose writing was cut short. Each line is decoded
+// on its own: a later line that is rejected leaves nothing in the one taken.
+func opfsLast[T any, P interface {
+	*T
+	valid() bool
+}](content []byte) (rec T, end int, ok bool) {
 	end = bytes.LastIndexByte(content, '\n') + 1
 	lines := content[:end]
 	for len(lines) > 0 {
 		i := bytes.LastIndexByte(lines[:len(lines)-1], '\n') + 1
-		if err := json.Unmarshal(lines[i:len(lines)-1], v); err == nil && v.valid() {
-			return end, true
+		var line T
+		if err := json.Unmarshal(lines[i:len(lines)-1], &line); err == nil && P(&line).valid() {
+			return line, end, true
 		}
 		lines = lines[:i]
 	}
-	return end, false
+	return rec, end, false
+}
+
+// opfsAbsent reports whether err, from looking up an entry to read it, says
+// the entry is not there: nothing is under the name, or an entry of the other
+// kind is -- a directory where a file is expected, or the reverse -- which a
+// reader ignores (opfs.md).
+func opfsAbsent(err error) bool {
+	return errors.Is(err, ErrNotExist) || opfsErrorName(err) == "TypeMismatchError"
 }
 
 func (s *OpfsStores) readRef(seg string, d Digest) (opfsRef, bool, error) {
 	var r opfsRef
 	dir, err := s.refDir(seg, string(d.Algorithm()), false)
-	if errors.Is(err, ErrNotExist) {
+	if opfsAbsent(err) {
 		return r, false, nil
 	} else if err != nil {
 		return r, false, err
 	}
 	content, err := opfsReadFile(dir, d.Encoded())
-	if errors.Is(err, ErrNotExist) {
+	if opfsAbsent(err) {
 		return r, false, nil
 	} else if err != nil {
 		return r, false, err
 	}
-	_, ok := opfsLast(content, &r)
+	r, _, ok := opfsLast[opfsRef](content)
 	return r, ok, nil
 }
 
 func (s *OpfsStores) readBlob(d Digest) (opfsBlob, bool, error) {
 	var b opfsBlob
 	dir, err := s.dir(false, "blob", string(d.Algorithm()))
-	if errors.Is(err, ErrNotExist) {
+	if opfsAbsent(err) {
 		return b, false, nil
 	} else if err != nil {
 		return b, false, err
 	}
 	content, err := opfsReadFile(dir, d.Encoded())
-	if errors.Is(err, ErrNotExist) {
+	if opfsAbsent(err) {
 		return b, false, nil
 	} else if err != nil {
 		return b, false, err
 	}
-	_, ok := opfsLast(content, &b)
+	b, _, ok := opfsLast[opfsBlob](content)
 	return b, ok, nil
 }
 
@@ -332,14 +345,14 @@ func (s *OpfsStores) writeBlob(d Digest, b opfsBlob) error {
 func (s *OpfsStores) referenced(d Digest) (bool, error) {
 	for seg := range s.spaces {
 		dir, err := s.refDir(seg, string(d.Algorithm()), false)
-		if errors.Is(err, ErrNotExist) {
+		if opfsAbsent(err) {
 			continue
 		} else if err != nil {
 			return false, err
 		}
 		if _, err := opfsAwaitCall(dir, "getFileHandle", d.Encoded()); err == nil {
 			return true, nil
-		} else if !errors.Is(err, ErrNotExist) {
+		} else if !opfsAbsent(err) {
 			return false, err
 		}
 	}
@@ -354,7 +367,7 @@ func (s *OpfsStores) dropBlob(d Digest) (bool, error) {
 		return false, err
 	}
 	dir, err := s.dir(false, "blob", string(d.Algorithm()))
-	if errors.Is(err, ErrNotExist) {
+	if opfsAbsent(err) {
 		return false, nil
 	} else if err != nil {
 		return false, err
@@ -595,18 +608,17 @@ func (s *OpfsStore) Label(ctx context.Context, d Digest, labels Labels) error {
 	}
 	defer unlock()
 	dir, err := s.g.refDir(s.seg, string(d.Algorithm()), false)
-	if errors.Is(err, ErrNotExist) {
+	if opfsAbsent(err) {
 		return ErrNotExist
 	} else if err != nil {
 		return err
 	}
-	return opfsWithFile(dir, d.Encoded(), false, func(h js.Value) error {
+	err = opfsWithFile(dir, d.Encoded(), false, func(h js.Value) error {
 		content, err := opfsReadHandle(h)
 		if err != nil {
 			return err
 		}
-		var r opfsRef
-		end, ok := opfsLast(content, &r)
+		r, end, ok := opfsLast[opfsRef](content)
 		if !ok {
 			return ErrNotExist
 		}
@@ -615,6 +627,10 @@ func (s *OpfsStore) Label(ctx context.Context, d Digest, labels Labels) error {
 		r = opfsRef{Added: opfsNow(), Size: r.Size, Labels: cloneLabels(labels)}
 		return opfsWriteHandle(h, int64(end), opfsLine(r))
 	})
+	if opfsAbsent(err) {
+		return ErrNotExist
+	}
+	return err
 }
 
 func (s *OpfsStore) Erase(ctx context.Context, d Digest) error {
@@ -628,12 +644,12 @@ func (s *OpfsStore) Erase(ctx context.Context, d Digest) error {
 	}
 	defer unlock()
 	dir, err := s.g.refDir(s.seg, string(d.Algorithm()), false)
-	if errors.Is(err, ErrNotExist) {
+	if opfsAbsent(err) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	if _, err := opfsAwaitCall(dir, "getFileHandle", d.Encoded()); errors.Is(err, ErrNotExist) {
+	if _, err := opfsAwaitCall(dir, "getFileHandle", d.Encoded()); opfsAbsent(err) {
 		return nil
 	} else if err != nil {
 		return err
@@ -777,7 +793,7 @@ func (s *OpfsStore) Walk(ctx context.Context) iter.Seq2[Info, error] {
 // markers lists the digests that have a marker file in the namespace, by name.
 func (s *OpfsStores) markers(seg string) ([]Digest, error) {
 	ns, err := s.dir(false, "refs", seg)
-	if errors.Is(err, ErrNotExist) {
+	if opfsAbsent(err) {
 		return nil, nil
 	} else if err != nil {
 		return nil, err
@@ -1360,7 +1376,14 @@ func opfsWriteFile(dir js.Value, name string, p []byte) error {
 	})
 }
 
+// opfsRemove removes the file name from dir. Nothing under the name, or a
+// directory, is left as it is: the store removes files only.
 func opfsRemove(dir js.Value, name string) error {
+	if _, err := opfsAwaitCall(dir, "getFileHandle", name); opfsAbsent(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	_, err := opfsAwaitCall(dir, "removeEntry", name)
 	if errors.Is(err, ErrNotExist) {
 		return nil
