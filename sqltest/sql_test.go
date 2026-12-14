@@ -355,8 +355,14 @@ func TestReclaimAfterTheLastErase(t *testing.T) {
 		if n, err := p.Reclaim(t.Context(), 20*time.Millisecond); err != nil || n != 0 {
 			t.Fatalf("Reclaim with a reference left = %d, %v", n, err)
 		}
+		// The blob is old by now: only the last erase's touch keeps it from a
+		// reclaim within the grace.
+		p.exec(t, "UPDATE {p}blob SET touched = 0 WHERE digest = ?", string(m.Digest))
 		if err := other.Erase(t.Context(), m.Digest); err != nil {
 			t.Fatal(err)
+		}
+		if n := p.count(t, "blob", "digest = '"+string(m.Digest)+"' AND touched > 0"); n != 1 {
+			t.Fatalf("blob rows touched by the last erase = %d", n)
 		}
 		// Erase touched the blob: a reclaim within the grace leaves it.
 		if n, err := p.Reclaim(t.Context(), time.Hour); err != nil || n != 0 {
