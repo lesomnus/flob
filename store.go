@@ -234,6 +234,78 @@ func AsUploadPresigner(s Store) (UploadPresigner, bool) {
 	return nil, false
 }
 
+// NamespaceUploader is an optional capability beside [UploadPresigner]: a
+// client uploads a blob's bytes straight to the backing service, as there, but
+// to a place that is this store's own rather than to the pool, and the store
+// takes the upload in from there. It is the direct upload for a host that must
+// not let a store gain a blob by knowing its digest, as [PoolLinker] lets it.
+//
+// What a caller of this store can get from it:
+//
+//   - With the bytes: a URL that puts them, and only them, in this store's
+//     upload place, and then the file, deduplicated with the pool's copy as
+//     [Store.Add] deduplicates it.
+//   - With only a digest: a URL it cannot use without the bytes, and from
+//     [NamespaceUploader.TakeUpload] [ErrNotExist]. Whether the pool or another
+//     store holds the blob changes neither answer, nor the requests made to
+//     reach it: a URL is issued all the same, and a take finds no upload of
+//     this store's all the same. Nothing answers as [PresignedUpload.Pooled]
+//     does.
+//   - With a URL issued to another store: that store's upload place, which
+//     only that store takes from. With an expired one: nothing.
+//
+// Once the bytes are uploaded, taking them shows, as Add does, the timing of a
+// pool that already had them, to a caller that had them too.
+type NamespaceUploader interface {
+	// PresignUpload answers how a client puts the blob d, size bytes long, in
+	// this store's upload place, valid for approximately ttl; d must be
+	// sha256. Uploading the same bytes again is harmless, and so is uploading
+	// them after another store did.
+	//
+	// When this store already references d, it is [ErrAlreadyExists]. When
+	// only the pool or another store holds d, it is a URL all the same: the
+	// caller has to send the bytes. It is [ErrPresignUnavailable] where
+	// [UploadPresigner.PresignAdd] is, and the caller adds the blob through
+	// [Store.Add] instead.
+	PresignUpload(ctx context.Context, d Digest, size int64, ttl time.Duration) (PresignedUpload, error)
+	// TakeUpload makes this store's upload of m.Digest a blob of the store,
+	// with m.Labels as its labels: the pool gains the blob if it lacks it, the
+	// store its reference, and the upload goes. It answers the complete
+	// [Meta], its size the upload's.
+	//
+	// Without an upload of this store's for m.Digest it is [ErrNotExist],
+	// whatever the pool or other stores hold, and also when this store already
+	// references it, as [Linker.Link] is without a source. With one, a store
+	// that already references it is [ErrAlreadyExists] with partial metadata,
+	// its labels unchanged, and the upload goes. A positive m.Size that is not
+	// the upload's is [ErrDigestMismatch] and changes nothing. Zero is the
+	// upload's size: the upload is this store's own and its size was fixed by
+	// the signature it was put with, so the size is something a caller may
+	// check, not something that grants anything. An invalid digest is the
+	// validation error from [Digest.Sanitize].
+	//
+	// An upload must be taken within the grace of the pool's [Reclaimer]; one
+	// that is not is removed by a reclaim.
+	TakeUpload(ctx context.Context, m Meta) (Meta, error)
+}
+
+// AsNamespaceUploader returns the first [NamespaceUploader] in s's decorator
+// chain, following Unwrap() Store methods, or false if none is found.
+// CacheStore and FallbackStore expose their primary store.
+func AsNamespaceUploader(s Store) (NamespaceUploader, bool) {
+	for s != nil {
+		if u, ok := s.(NamespaceUploader); ok {
+			return u, true
+		}
+		w, ok := s.(storeUnwrapper)
+		if !ok {
+			return nil, false
+		}
+		s = w.Unwrap()
+	}
+	return nil, false
+}
+
 func unwrapLinkSource(s Store) Store {
 	for s != nil {
 		u, ok := s.(storeUnwrapper)
@@ -421,7 +493,10 @@ func AsStageCleaner(s Stores) (StageCleaner, bool) {
 // a grace shorter than an Add can take is a grace that can lose a committed
 // blob, and zero is refused. The same holds for a blob uploaded to a URL from
 // [UploadPresigner]: [PoolLinker.LinkPool] must reference it within grace of
-// the upload, or a reclaim may take it first. Once Reclaim has run twice, at least grace apart,
+// the upload, or a reclaim may take it first. An upload to a URL from
+// [NamespaceUploader] is in no store's or pool's keeping until it is taken:
+// [NamespaceUploader.TakeUpload] must take it within grace of the upload, and a
+// reclaim removes one older than that, which it does not count. Once Reclaim has run twice, at least grace apart,
 // after the last reference to a blob was erased, no copy of its bytes remains
 // in the backend -- backups are the operator's.
 //

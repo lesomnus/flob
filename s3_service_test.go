@@ -308,6 +308,179 @@ func TestS3PresignAddService(t *testing.T) {
 	})
 }
 
+// TestS3NamespaceUploadService uploads for one namespace to the service, takes
+// the upload in, and shows another namespace cannot.
+func TestS3NamespaceUploadService(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	now := func() time.Time { return time.Unix(0, clock.Load()) }
+	stores := serviceS3Stores(t, serviceS3Prefix(t), "", S3DirectAddProbe, now)
+	stores.cleanUp(t)
+
+	const content = "uploaded straight to the service, for one namespace"
+	d := DigestFromBytes([]byte(content))
+	size := int64(len(content))
+	other := strings.ToUpper(content)
+	there := func(key string) bool {
+		ok, err := stores.exists(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	a := stores.Use("a").(*S3Store)
+	b := stores.Use("b").(*S3Store)
+
+	up, err := a.PresignUpload(t.Context(), d, size, time.Minute)
+	if err != nil {
+		t.Fatalf("presign upload: %v", err)
+	}
+	t.Logf("issued with X-Amz-SignedHeaders=%s", must(url.Parse(up.URL)).Query().Get("X-Amz-SignedHeaders"))
+	with := func(name, value string) http.Header {
+		h := up.Header.Clone()
+		if value == "" {
+			h.Del(name)
+		} else {
+			h.Set(name, value)
+		}
+		return h
+	}
+	otherSum := sha256.Sum256([]byte(other))
+	for _, c := range []struct {
+		name   string
+		header http.Header
+		body   string
+	}{
+		{"other bytes of the same length", up.Header, other},
+		{"other bytes with their own checksum", with("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(otherSum[:])), other},
+		{"other bytes without the checksum", with("X-Amz-Checksum-Sha256", ""), other},
+		{"fewer bytes, length to match", with("Content-Length", strconv.FormatInt(size-1, 10)), content[:size-1]},
+		{"another content type", with("Content-Type", "text/html"), content},
+	} {
+		status, said := sendUpload(t, up, c.header, c.body)
+		t.Logf("%s: %d %s", c.name, status, firstLine(said))
+		if status/100 == 2 {
+			t.Errorf("%s: stored (%d)", c.name, status)
+		}
+		if there(stores.uploadKey(d, "a")) {
+			t.Fatalf("%s: something is at the key", c.name)
+		}
+	}
+
+	// The client adds an encoding it need not sign; the blob does not keep it.
+	h := up.Header.Clone()
+	h.Set("Content-Encoding", "gzip")
+	status, said := sendUpload(t, up, h, content)
+	t.Logf("the right bytes: %d %s", status, firstLine(said))
+	if status != http.StatusOK {
+		t.Fatalf("the right bytes: %d", status)
+	}
+	status, said = sendUpload(t, up, up.Header, content)
+	t.Logf("the same PUT again: %d %s", status, firstLine(said))
+	if status != http.StatusOK {
+		t.Fatalf("the same PUT again = %d; want 200", status)
+	}
+
+	req := must(stores.newRequest(t.Context(), http.MethodHead, stores.uploadKey(d, "a"), nil, nil))
+	req.Header.Set("X-Amz-Checksum-Mode", "ENABLED")
+	res := must(stores.send(req, emptyPayloadHash))
+	res.Body.Close()
+	t.Logf("HEAD of the upload with x-amz-checksum-mode: ENABLED: %d, x-amz-checksum-sha256 %q, x-amz-checksum-type %q", res.StatusCode, res.Header.Get("X-Amz-Checksum-Sha256"), res.Header.Get("X-Amz-Checksum-Type"))
+
+	// b knows the digest; it gets what it gets for one nobody uploaded.
+	unknown := DigestFromBytes([]byte("nobody uploaded this"))
+	for _, d := range []Digest{d, unknown} {
+		if _, err := b.TakeUpload(t.Context(), Meta{Digest: d}); !errors.Is(err, ErrNotExist) {
+			t.Fatalf("b's take of %s = %v; want ErrNotExist", d, err)
+		}
+	}
+	if there(stores.refKey(d, "b")) || !there(stores.uploadKey(d, "a")) {
+		t.Fatal("b's take changed something")
+	}
+
+	if _, err := a.TakeUpload(t.Context(), Meta{Digest: d, Size: size + 1}); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("take with another size = %v; want ErrDigestMismatch", err)
+	}
+	m, err := a.TakeUpload(t.Context(), Meta{Digest: d, Size: size, Labels: Labels{"Owner": {"a"}}})
+	if err != nil || m.Size != size {
+		t.Fatalf("take = %+v, %v", m, err)
+	}
+	if got := string(read(t, a, d)); got != content {
+		t.Fatalf("a reads %q", got)
+	}
+	blob := must(stores.head(t.Context(), stores.blobKey(d)))
+	blob.Body.Close()
+	t.Logf("blob/ after the take: Content-Type %q, Content-Encoding %q", blob.Header.Get("Content-Type"), blob.Header.Get("Content-Encoding"))
+	if !identityResponse(blob) {
+		t.Fatal("the blob kept the client's encoding")
+	}
+	if there(stores.uploadKey(d, "a")) {
+		t.Fatal("the upload is left")
+	}
+	if _, err := a.TakeUpload(t.Context(), Meta{Digest: d}); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("second take = %v; want ErrNotExist", err)
+	}
+
+	// b uploads the same bytes itself, and both reference one blob.
+	up, err = b.PresignUpload(t.Context(), d, size, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, said := sendUpload(t, up, up.Header, content); status != http.StatusOK {
+		t.Fatalf("b's PUT = %d %s", status, said)
+	}
+	if _, err := b.TakeUpload(t.Context(), Meta{Digest: d}); err != nil {
+		t.Fatalf("b's take: %v", err)
+	}
+	if got := string(read(t, b, d)); got != content {
+		t.Fatalf("b reads %q", got)
+	}
+
+	// Does the service refuse a copy onto a key that is there?
+	creq := must(stores.newRequest(t.Context(), http.MethodPut, stores.blobKey(d), nil, nil))
+	creq.ContentLength = 0
+	creq.Header.Set("X-Amz-Copy-Source", awsURIEncode("/"+stores.bucket+"/"+stores.blobKey(d), false))
+	creq.Header.Set("X-Amz-Metadata-Directive", "REPLACE")
+	creq.Header.Set("Content-Type", "application/octet-stream")
+	creq.Header.Set("If-None-Match", "*")
+	cres := must(stores.send(creq, emptyPayloadHash))
+	cb, _ := io.ReadAll(cres.Body)
+	cres.Body.Close()
+	t.Logf("CopyObject onto an existing key with If-None-Match: *: %d %s", cres.StatusCode, firstLine(string(cb)))
+
+	t.Run("reclaim", func(t *testing.T) {
+		const content = "uploaded for a namespace and never taken"
+		d := DigestFromBytes([]byte(content))
+		up, err := a.PresignUpload(t.Context(), d, int64(len(content)), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status, said := sendUpload(t, up, up.Header, content); status != http.StatusOK {
+			t.Fatalf("PUT = %d %s", status, said)
+		}
+		const grace = time.Hour
+		clock.Add(int64(grace - time.Minute))
+		if _, err := stores.Reclaim(t.Context(), grace); err != nil {
+			t.Fatal(err)
+		}
+		if !there(stores.uploadKey(d, "a")) {
+			t.Fatal("reclaimed within the grace")
+		}
+		clock.Add(int64(2 * time.Minute))
+		n, err := stores.Reclaim(t.Context(), grace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("reclaim %s after the upload: counted %d, upload there %v", grace+time.Minute, n, there(stores.uploadKey(d, "a")))
+		if there(stores.uploadKey(d, "a")) {
+			t.Fatal("not removed past the grace")
+		}
+		if _, err := a.TakeUpload(t.Context(), Meta{Digest: d}); !errors.Is(err, ErrNotExist) {
+			t.Fatalf("take of a reclaimed upload = %v; want ErrNotExist", err)
+		}
+	})
+}
+
 // TestS3EmptyBlobService adds a blob of no bytes to the service on each path an
 // Add takes, and stages one, and reads each back.
 func TestS3EmptyBlobService(t *testing.T) {
