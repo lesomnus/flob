@@ -2128,3 +2128,69 @@ func TestS3DirectAddCacheFill(t *testing.T) {
 		t.Fatal("the fill was not streamed")
 	}
 }
+
+// TestS3PutObjectCarriesAChecksum: a bucket with Object Lock refuses a
+// PutObject that carries neither Content-MD5 nor an x-amz-checksum-* header,
+// so every PutObject the pool sends carries one -- the SHA-256 it is signed
+// over, when it has no other.
+func TestS3PutObjectCarriesAChecksum(t *testing.T) {
+	g, _ := newMockS3Stores(t)
+	g.stagePartSize = 5 << 20
+	var (
+		mu      sync.Mutex
+		puts    int
+		missing []string
+	)
+	transport := g.cl.Transport
+	g.cl.Transport = rangeRoundTripper(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPut && r.Header.Get("X-Amz-Copy-Source") == "" && r.URL.Query().Get("uploadId") == "" {
+			mu.Lock()
+			puts++
+			sum := r.Header.Get("X-Amz-Checksum-Sha256")
+			switch payload := r.Header.Get("X-Amz-Content-Sha256"); {
+			case sum == "" && r.Header.Get("Content-MD5") == "":
+				missing = append(missing, r.URL.Opaque+": none")
+			case sum != "" && payload != unsignedPayload:
+				if b, _ := base64.StdEncoding.DecodeString(sum); hex.EncodeToString(b) != payload {
+					missing = append(missing, r.URL.Opaque+": not the payload's")
+				}
+			}
+			mu.Unlock()
+		}
+		return transport.RoundTrip(r)
+	})
+
+	ctx := t.Context()
+	a, b := g.Use("a"), g.Use("b")
+	spooled, err := a.Add(ctx, Meta{Labels: Labels{"Owner": {"a"}}}, strings.NewReader("spooled"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Add(ctx, Meta{Digest: DigestFromBytes([]byte("streamed")), Size: 8}, strings.NewReader("streamed")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Add(ctx, Meta{}, strings.NewReader("")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Label(ctx, spooled.Digest, Labels{"Owner": {"still a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.(Linker).Link(ctx, spooled.Digest, a); err != nil {
+		t.Fatal(err)
+	}
+	st, err := a.(*S3Store).Begin(ctx, Canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part := bytes.Repeat([]byte("x"), 5<<20+1)
+	if _, err := st.Append(ctx, 0, bytes.NewReader(part)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Commit(ctx, Meta{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if puts == 0 || len(missing) > 0 {
+		t.Fatalf("of %d PutObjects, without a checksum of their body: %v", puts, missing)
+	}
+}
