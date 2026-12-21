@@ -8,6 +8,8 @@ package flob
 //	<prefix>blob/<algo>/<hex>            the one shared copy of each blob (dedup)
 //	<prefix>refs/<store>/<algo>/<hex>   per-store reference marker; labels + size
 //	                                    are kept in the marker's x-amz-meta-* headers
+//	<prefix>up/<store>/<algo>/<hex>     a client's upload for one store, until
+//	                                    [S3Store.TakeUpload] takes it (see there)
 //	<prefix>probe/checksum              written by the checksum probe (see
 //	                                    [S3DirectAdd]), then removed if allowed
 //
@@ -46,11 +48,12 @@ import (
 )
 
 var (
-	_ Stores          = (*S3Stores)(nil)
-	_ Store           = (*S3Store)(nil)
-	_ Presigner       = (*S3Store)(nil)
-	_ UploadPresigner = (*S3Store)(nil)
-	_ PoolLinker      = (*S3Store)(nil)
+	_ Stores            = (*S3Stores)(nil)
+	_ Store             = (*S3Store)(nil)
+	_ Presigner         = (*S3Store)(nil)
+	_ UploadPresigner   = (*S3Store)(nil)
+	_ PoolLinker        = (*S3Store)(nil)
+	_ NamespaceUploader = (*S3Store)(nil)
 )
 
 // metaSizeKey is the reserved x-amz-meta suffix that records a blob's size on the
@@ -242,6 +245,12 @@ func (s *S3Stores) blobKey(d Digest) string {
 
 func (s *S3Stores) refKey(d Digest, id string) string {
 	return s.refPrefix(id) + d.Algorithm().String() + "/" + d.Encoded()
+}
+
+// uploadKey is where a client's upload of d for the store id goes; see
+// [S3Store.PresignUpload].
+func (s *S3Stores) uploadKey(d Digest, id string) string {
+	return s.prefix + "up/" + namespaceSegment(id) + "/" + d.Algorithm().String() + "/" + d.Encoded()
 }
 
 // refPrefix is the listing prefix that holds every reference of one namespace.
@@ -875,24 +884,12 @@ const s3PutLimit = 5 << 30
 // The upload writes no reference: [S3Store.LinkPool] does, and must within the
 // reclaim's grace of the upload (see [Reclaimer]).
 func (s *S3Store) PresignAdd(ctx context.Context, d Digest, size int64, ttl time.Duration) (PresignedUpload, error) {
-	d, err := d.Sanitize()
+	d, err := s.stores.presignable(ctx, "presign add", d, size)
 	if err != nil {
 		return PresignedUpload{}, err
 	}
-	if d.Algorithm() != digest.SHA256 {
-		return PresignedUpload{}, fmt.Errorf("%w: %s is not sha256", ErrPresignUnavailable, d.Algorithm())
-	}
-	if size < 0 {
-		return PresignedUpload{}, fmt.Errorf("s3: presign add: negative size %d", size)
-	}
-	if size > s3PutLimit {
-		return PresignedUpload{}, fmt.Errorf("%w: %d bytes is more than one PUT takes", ErrPresignUnavailable, size)
-	}
 
 	g := s.stores
-	if !g.streams(ctx) {
-		return PresignedUpload{}, fmt.Errorf("%w: the service was not shown to check x-amz-checksum-sha256", ErrPresignUnavailable)
-	}
 	if ok, err := g.exists(ctx, g.refKey(d, s.id)); err != nil {
 		return PresignedUpload{}, err
 	} else if ok {
@@ -906,18 +903,52 @@ func (s *S3Store) PresignAdd(ctx context.Context, d Digest, size int64, ttl time
 		return PresignedUpload{Pooled: true}, nil
 	}
 
-	sum, err := hex.DecodeString(d.Encoded())
+	header := uploadHeader(d, size)
+	// So that the URL cannot replace how a blob other stores reference is
+	// stored.
+	header.Set("If-None-Match", "*")
+	return g.presignUpload(ctx, g.blobKey(d), header, ttl)
+}
+
+// presignable is d sanitized, or why no upload of it size bytes long is
+// issued; see [S3Store.PresignAdd].
+func (s *S3Stores) presignable(ctx context.Context, op string, d Digest, size int64) (Digest, error) {
+	d, err := d.Sanitize()
 	if err != nil {
-		return PresignedUpload{}, err
+		return "", err
 	}
+	if d.Algorithm() != digest.SHA256 {
+		return "", fmt.Errorf("%w: %s is not sha256", ErrPresignUnavailable, d.Algorithm())
+	}
+	if size < 0 {
+		return "", fmt.Errorf("s3: %s: negative size %d", op, size)
+	}
+	if size > s3PutLimit {
+		return "", fmt.Errorf("%w: %d bytes is more than one PUT takes", ErrPresignUnavailable, size)
+	}
+	if !s.streams(ctx) {
+		return "", fmt.Errorf("%w: the service was not shown to check x-amz-checksum-sha256", ErrPresignUnavailable)
+	}
+	return d, nil
+}
+
+// uploadHeader is what a presigned upload of the sha256 blob d, size bytes
+// long, is signed over: its length, its content type, and its checksum, which
+// the service checks the body against.
+func uploadHeader(d Digest, size int64) http.Header {
+	sum, _ := hex.DecodeString(d.Encoded())
 	header := http.Header{}
 	header.Set("Content-Length", strconv.FormatInt(size, 10))
 	// Signed so the client cannot choose how the bucket serves the bytes to
 	// everyone a PresignOpen sends there.
 	header.Set("Content-Type", "application/octet-stream")
-	header.Set("If-None-Match", "*")
 	header.Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(sum))
-	loc, err := g.presign(ctx, http.MethodPut, g.blobKey(d), header, ttl)
+	return header
+}
+
+// presignUpload is a presigned PUT of key that carries header.
+func (s *S3Stores) presignUpload(ctx context.Context, key string, header http.Header, ttl time.Duration) (PresignedUpload, error) {
+	loc, err := s.presign(ctx, http.MethodPut, key, header, ttl)
 	if err != nil {
 		return PresignedUpload{}, err
 	}
@@ -985,6 +1016,193 @@ func (s *S3Store) LinkPool(ctx context.Context, m Meta) (Meta, error) {
 		return Meta{Digest: d}, statusError("link pool ref", res)
 	}
 	return m.Clone(), nil
+}
+
+// PresignUpload implements [NamespaceUploader]: the presigned PUT of
+// [S3Store.PresignAdd], signed over the same checksum, length and content type,
+// but of up/<store>/<algo>/<hex>, a key of this store's own, and without
+// If-None-Match. A second PUT of the key can only store the same bytes again,
+// so it is not refused: a client that sends them twice, or after another store
+// did, is answered 200 both times. Issued where PresignAdd is.
+//
+// It reads only refs/<store>/..., for a duplicate: whatever blob/ holds, the
+// client sends the bytes.
+func (s *S3Store) PresignUpload(ctx context.Context, d Digest, size int64, ttl time.Duration) (PresignedUpload, error) {
+	g := s.stores
+	d, err := g.presignable(ctx, "presign upload", d, size)
+	if err != nil {
+		return PresignedUpload{}, err
+	}
+	if ok, err := g.exists(ctx, g.refKey(d, s.id)); err != nil {
+		return PresignedUpload{}, err
+	} else if ok {
+		return PresignedUpload{}, ErrAlreadyExists
+	}
+	return g.presignUpload(ctx, g.uploadKey(d, s.id), uploadHeader(d, size), ttl)
+}
+
+// TakeUpload implements [NamespaceUploader]: HEAD up/<store>/... for the
+// upload and its size, HEAD blob/... and, when that is missing, a copy of the
+// upload to it inside the bucket, a conditional PUT of the reference as
+// [S3Store.LinkPool] writes it, and a DELETE of the upload.
+//
+// # What is checked, and what is trusted
+//
+// That the upload holds the digest's bytes is the service's check, as it is for
+// PresignAdd: up/ keys are written by holders of a URL from PresignUpload, each
+// signed over the digest's SHA-256 in x-amz-checksum-sha256 and issued only
+// where the service was shown to refuse a body that does not match it, and by
+// nothing else flob does. The key is the digest. The HEAD asks for the stored
+// checksum too (x-amz-checksum-mode: ENABLED); a service that answers one
+// that is not the digest's -- something else wrote the key -- is
+// [ErrDigestMismatch], and one that answers none is trusted on the above.
+//
+// The copy replaces the upload's metadata with Content-Type:
+// application/octet-stream and nothing else, so a Content-Encoding or
+// Cache-Control the client added unsigned does not reach blob/, which other
+// stores read.
+//
+// # Requests
+//
+// Nothing reads refs/ before the reference is written: its If-None-Match
+// answers a duplicate. The HEAD of blob/ is there so that a blob the pool
+// already has is not copied again: a HEAD is a cheaper request than a copy, and
+// a copy would rewrite an object other stores are reading. The copy carries
+// If-None-Match: * as well, which AWS S3 answers 412 when another take or Add
+// got there first, and which a service that ignores it, as MinIO does, answers
+// by storing the same bytes. The upload is deleted inline once the reference is
+// written, and a failure to delete it does not fail the take: what is left is
+// removed by the next take of it, or by a reclaim once it is older than grace.
+//
+// # Partial failure
+//
+// Every step can be repeated. A take that copied and stopped leaves blob/
+// unreferenced and the upload where it was, and the next take skips the copy;
+// one that wrote the reference and stopped leaves the upload, which the next
+// take answers [ErrAlreadyExists] for and deletes. One reference key per store
+// and digest means a store never references a blob twice. Of two takes at once,
+// one writes the reference and the other is [ErrAlreadyExists], or
+// [ErrNotExist] when the first has already deleted the upload.
+//
+// A blob a reclaim has put in trash/ is not in blob/, so it is copied there from
+// the upload; a blob/ that a reclaim puts aside after the HEAD found it is the
+// race [S3Store.Add] has, and is read from trash/ and put back as it is for
+// Add, so long as the take is within grace.
+func (s *S3Store) TakeUpload(ctx context.Context, m Meta) (Meta, error) {
+	if err := ctx.Err(); err != nil {
+		return Meta{}, err
+	}
+	d, err := m.Digest.Sanitize()
+	if err != nil {
+		return Meta{}, err
+	}
+	g := s.stores
+	up := g.uploadKey(d, s.id)
+
+	req, err := g.newRequest(ctx, http.MethodHead, up, nil, nil)
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	req.Header.Set("X-Amz-Checksum-Mode", "ENABLED")
+	// Its length as stored, whatever Content-Encoding the client gave it;
+	// the copy drops that.
+	req.Header.Set("Accept-Encoding", "identity")
+	res, err := g.send(req, emptyPayloadHash)
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	defer res.Body.Close()
+	switch {
+	case res.StatusCode == http.StatusNotFound:
+		return Meta{Digest: d}, ErrNotExist
+	case res.StatusCode != http.StatusOK:
+		return Meta{Digest: d}, statusError("head upload", res)
+	}
+	size := res.ContentLength
+	if size < 0 {
+		return Meta{Digest: d}, fmt.Errorf("s3: upload of %s has no length", d)
+	}
+	if sum := res.Header.Get("X-Amz-Checksum-Sha256"); sum != "" {
+		if want, _ := hex.DecodeString(d.Encoded()); sum != base64.StdEncoding.EncodeToString(want) {
+			return Meta{Digest: d}, ErrDigestMismatch
+		}
+	}
+	if m.Size > 0 && m.Size != size {
+		return Meta{Digest: d}, ErrDigestMismatch
+	}
+
+	if ok, err := g.exists(ctx, g.blobKey(d)); err != nil {
+		return Meta{Digest: d}, err
+	} else if !ok {
+		if err := g.copyUpload(ctx, d, up, size); err != nil {
+			return Meta{Digest: d}, err
+		}
+	}
+
+	m = Meta{Digest: d, Labels: m.Labels, Size: size}
+	req, err = g.newRequest(ctx, http.MethodPut, g.refKey(d, s.id), nil, nil)
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	req.ContentLength = 0
+	req.Header.Set("If-None-Match", "*")
+	setLabelMeta(req.Header, m.Labels)
+	req.Header.Set(metaPrefix+metaSizeKey, strconv.FormatInt(size, 10))
+	res, err = g.send(req, emptyPayloadHash)
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	defer res.Body.Close()
+	switch {
+	case res.StatusCode == http.StatusPreconditionFailed:
+		err = ErrAlreadyExists
+	case res.StatusCode/100 != 2:
+		return Meta{Digest: d}, statusError("take upload ref", res)
+	}
+
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), g.stage.OperationTimeout)
+	defer cancel()
+	g.deleteKey(cleanup, up)
+	if err != nil {
+		return Meta{Digest: d}, err
+	}
+	return m.Clone(), nil
+}
+
+// copyUpload copies the upload at src, size bytes of d, to blob/ inside the
+// bucket, with no metadata but its content type; see [S3Store.TakeUpload]. An
+// upload that is gone is [ErrNotExist], and a blob/ already there is done.
+func (s *S3Stores) copyUpload(ctx context.Context, d Digest, src string, size int64) error {
+	dst := s.blobKey(d)
+	if size > s3CopyLimit {
+		// Not reached from PresignUpload, which is one PUT; a multipart
+		// upload is created with no metadata to replace.
+		return s.copyParts(ctx, dst, src, size)
+	}
+
+	req, err := s.newRequest(ctx, http.MethodPut, dst, nil, nil)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = 0
+	req.Header.Set("X-Amz-Copy-Source", awsURIEncode("/"+s.bucket+"/"+src, false))
+	req.Header.Set("X-Amz-Metadata-Directive", "REPLACE")
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("If-None-Match", "*")
+	res, err := s.send(req, emptyPayloadHash)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	switch {
+	case res.StatusCode == http.StatusPreconditionFailed:
+		return nil
+	case res.StatusCode == http.StatusNotFound:
+		return ErrNotExist
+	case res.StatusCode/100 != 2:
+		return statusError("copy upload", res)
+	}
+	return copyResult(res.Body)
 }
 
 func (s *S3Store) Label(ctx context.Context, d Digest, labels Labels) error {

@@ -165,6 +165,45 @@ blob's is `ErrDigestMismatch`. An uploaded blob no store references is taken by
 a reclaim like any other, so `LinkPool` must follow the upload within the
 reclaim's `grace`. HTTP exposes neither.
 
+### Upload for one namespace
+
+`NamespaceUploader` (S3 only) is the direct upload for a host that must not let
+a namespace gain a blob by knowing its digest. The client still uploads straight
+to the bucket, but to a key of the namespace's own, and the namespace takes the
+upload in from there:
+
+```go
+store := stores.Use(namespace)
+nu, ok := flob.AsNamespaceUploader(store)
+if !ok {
+    // Add as usual.
+}
+upload, err := nu.PresignUpload(ctx, digest, size, 15*time.Minute)
+switch {
+case errors.Is(err, flob.ErrPresignUnavailable):
+    // Add as usual.
+case err != nil:
+    return err // ErrAlreadyExists: the namespace has it.
+default:
+    // The client sends upload.Method to upload.URL with upload.Header.
+}
+// Once the client has uploaded:
+meta, err := nu.TakeUpload(ctx, flob.Meta{Digest: digest, Size: size, Labels: labels})
+```
+
+The URL is signed as `PresignAdd`'s is, over the SHA-256 and the length, and is
+issued where `PresignAdd`'s is. It is issued whatever the pool holds: there is no
+`Pooled`, and the client always sends the bytes. `TakeUpload` makes the
+namespace's own upload a file of the namespace -- the pool gains the blob by a
+copy inside the bucket if it lacks it, the namespace its reference, and the
+upload goes -- and answers `ErrNotExist` when the namespace has no upload of the
+digest, whether or not the pool or another namespace holds it. So a namespace
+that knows only a digest gets nothing it could not get from `Add`. One that
+already references it is `ErrAlreadyExists`; a size that is not the upload's is
+`ErrDigestMismatch`. An upload must be taken within the reclaim's `grace`; a
+reclaim removes one older than that. Memory, OS, SQL and OPFS do not implement
+it: their uploads go through `Add`. HTTP does not expose it.
+
 ## Adopt a file into the filesystem store
 
 `OsStore.Adopt` publishes a file that is already on the store's filesystem,
@@ -419,7 +458,8 @@ worker terminated in the middle of an `Add` or an `Erase` left (see
 [opfs.md](opfs.md#one-owner)).
 
 `grace` is the longest an `Add` may take, and the longest a presigned upload
-may wait for its `LinkPool`. After a reclaim — two, on S3, at least
+may wait for its `LinkPool`, or an upload for one namespace for its
+`TakeUpload`: S3's reclaim removes such an upload once it is older. After a reclaim — two, on S3, at least
 `grace` apart — following the last `Erase` of a blob, no copy of its bytes remains
 in the backend; backups are the operator's.
 

@@ -230,6 +230,14 @@ func (s *S3Stores) parseKey(key, under string) (Digest, bool) {
 //
 // A blob is put aside only once it has itself been in the bucket for grace, so
 // that one a slow Add has uploaded and not yet referenced is left to it.
+//
+// # Uploads no take took
+//
+// An upload in up/ (see [S3Store.TakeUpload]) is the bytes of no blob until
+// it is taken, and no reference reads it, so one older than grace is deleted
+// outright rather than put aside: a take that finds it gone is [ErrNotExist],
+// and the client uploads again. Those are not counted. A bucket lifecycle rule
+// that expires <prefix>up/ after longer than grace does the same.
 func (s *S3Stores) Reclaim(ctx context.Context, grace time.Duration) (int, error) {
 	if grace <= 0 {
 		return 0, errNoGrace
@@ -297,7 +305,41 @@ func (s *S3Stores) Reclaim(ctx context.Context, grace time.Duration) (int, error
 		}
 	}
 
+	// Uploads no take took.
+	for entry, err := range s.listRefs(ctx, s.prefix+"up/", "") {
+		if err != nil {
+			return n, err
+		}
+		if _, _, ok := s.parseUploadKey(entry.Key); !ok || !entry.LastModified.Before(before) {
+			continue
+		}
+		if err := s.deleteKey(ctx, entry.Key); err != nil {
+			return n, err
+		}
+	}
+
 	return n, nil
+}
+
+// parseUploadKey reads the digest and the store back out of an up/ key.
+func (s *S3Stores) parseUploadKey(key string) (Digest, string, bool) {
+	rest, ok := strings.CutPrefix(key, s.prefix+"up/")
+	if !ok {
+		return "", "", false
+	}
+	segment, rest, ok := strings.Cut(rest, "/")
+	if !ok {
+		return "", "", false
+	}
+	id, ok := refNamespace(segment)
+	if !ok {
+		return "", "", false
+	}
+	d, ok := s.parseKey(s.prefix+rest, "")
+	if !ok {
+		return "", "", false
+	}
+	return d, id, true
 }
 
 // The largest object one CopyObject copies, and the part a larger one is copied
