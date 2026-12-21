@@ -47,6 +47,9 @@ type mockS3 struct {
 	now func() time.Time
 
 	ignoreChecksum bool
+	// copyIgnoresIfNoneMatch makes a copy overwrite its destination despite
+	// If-None-Match: *, as MinIO does; AWS S3 answers 412.
+	copyIgnoresIfNoneMatch bool
 	// putHook, if set, may answer a PUT with the status it returns instead of
 	// storing it; 0 lets it through.
 	putHook func(r *http.Request) int
@@ -68,6 +71,9 @@ type mockObject struct {
 	meta     map[string]string // lowercased x-amz-meta-* name -> value
 	// What the PUT said, served back as S3 does.
 	contentType, contentEncoding string
+	// checksum is the x-amz-checksum-sha256 the PUT carried, served back on
+	// x-amz-checksum-mode: ENABLED.
+	checksum string
 }
 
 func newMockS3(bucket string) *mockS3 {
@@ -297,14 +303,20 @@ func (m *mockS3) put(w http.ResponseWriter, r *http.Request, key string) {
 			return
 		}
 	}
-	m.objects[key] = mockObject{data: data, meta: meta, modified: time.Now(), contentType: r.Header.Get("Content-Type"), contentEncoding: r.Header.Get("Content-Encoding")}
+	checksum := ""
+	if !m.ignoreChecksum {
+		checksum = r.Header.Get("X-Amz-Checksum-Sha256")
+	}
+	m.objects[key] = mockObject{data: data, meta: meta, modified: time.Now(), contentType: r.Header.Get("Content-Type"), contentEncoding: r.Header.Get("Content-Encoding"), checksum: checksum}
 	m.mu.Unlock()
 
 	w.Header().Set("ETag", fmt.Sprintf(`"%x"`, sha256.Sum256(data)))
 	w.WriteHeader(http.StatusOK)
 }
 
-// copy is CopyObject: a PUT naming its source rather than carrying a body.
+// copy is CopyObject: a PUT naming its source rather than carrying a body. The
+// copy keeps the source's metadata and checksum, or takes its metadata from the
+// request with x-amz-metadata-directive: REPLACE.
 func (m *mockS3) copy(w http.ResponseWriter, r *http.Request, key string) {
 	source, err := url.PathUnescape(r.Header.Get("X-Amz-Copy-Source"))
 	if err != nil {
@@ -320,7 +332,23 @@ func (m *mockS3) copy(w http.ResponseWriter, r *http.Request, key string) {
 		http.Error(w, "NoSuchKey", 404)
 		return
 	}
-	m.objects[key] = mockObject{data: append([]byte(nil), obj.data...), meta: obj.meta, modified: time.Now()}
+	if _, ok := m.objects[key]; ok && r.Header.Get("If-None-Match") == "*" && !m.copyIgnoresIfNoneMatch {
+		http.Error(w, "PreconditionFailed", http.StatusPreconditionFailed)
+		return
+	}
+	copied := obj
+	copied.data = append([]byte(nil), obj.data...)
+	copied.modified = time.Now()
+	if r.Header.Get("X-Amz-Metadata-Directive") == "REPLACE" {
+		copied.meta = map[string]string{}
+		for name, values := range r.Header {
+			if lower := strings.ToLower(name); strings.HasPrefix(lower, "x-amz-meta-") {
+				copied.meta[lower] = strings.Join(values, ",")
+			}
+		}
+		copied.contentType, copied.contentEncoding = r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding")
+	}
+	m.objects[key] = copied
 	fmt.Fprintf(w, `<CopyObjectResult><ETag>"%x"</ETag></CopyObjectResult>`, sha256.Sum256(obj.data))
 }
 
@@ -366,6 +394,15 @@ func (m *mockS3) getOrHead(w http.ResponseWriter, r *http.Request, key string, b
 	}
 	if obj.contentEncoding != "" {
 		h.Set("Content-Encoding", obj.contentEncoding)
+		// ServeContent leaves the length out of an encoded response; S3
+		// sends the stored length all the same.
+		if r.Header.Get("Range") == "" {
+			h.Set("Content-Length", strconv.Itoa(len(obj.data)))
+		}
+	}
+	if obj.checksum != "" && r.Header.Get("X-Amz-Checksum-Mode") == "ENABLED" {
+		h.Set("X-Amz-Checksum-Sha256", obj.checksum)
+		h.Set("X-Amz-Checksum-Type", "FULL_OBJECT")
 	}
 	h.Set("Last-Modified", obj.modified.UTC().Format(http.TimeFormat))
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(obj.data))
