@@ -316,10 +316,35 @@ func (s *S3Stores) newRequest(ctx context.Context, method, key string, query url
 
 // send signs and dispatches req.
 func (s *S3Stores) send(req *http.Request, payloadHash string) (*http.Response, error) {
+	setPutChecksum(req, payloadHash)
 	if err := s.signer.sign(req, payloadHash); err != nil {
 		return nil, err
 	}
 	return s.cl.Do(req)
+}
+
+// setPutChecksum gives a PutObject whose body's SHA-256 is its signed payload
+// hash that hash as x-amz-checksum-sha256 too, unless it carries a checksum of
+// its own. A bucket with Object Lock refuses a PutObject with neither
+// Content-MD5 nor an x-amz-checksum-* header, and a marker or a spooled blob
+// otherwise has neither. A copy has no body, and a part of a multipart upload
+// may carry a checksum only if the upload was created with its algorithm.
+func setPutChecksum(req *http.Request, payloadHash string) {
+	if req.Method != http.MethodPut || len(payloadHash) != sha256.Size*2 ||
+		req.Header.Get("X-Amz-Copy-Source") != "" || req.Header.Get("Content-MD5") != "" ||
+		strings.Contains(req.URL.RawQuery, "uploadId=") {
+		return
+	}
+	for name := range req.Header {
+		if strings.HasPrefix(strings.ToLower(name), "x-amz-checksum-") {
+			return
+		}
+	}
+	sum, err := hex.DecodeString(payloadHash)
+	if err != nil {
+		return
+	}
+	req.Header.Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(sum))
 }
 
 // head issues a HEAD for key. It returns the response (caller closes Body) on

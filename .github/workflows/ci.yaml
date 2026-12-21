@@ -80,6 +80,55 @@ jobs:
           go vet ./cmd/...
           go test -short -trimpath -timeout 10m ./cmd/...
 
+  # The S3 store against a real S3 server rather than the mock: the Versity S3
+  # Gateway on a POSIX directory, a tmpfs, whose user xattrs hold the objects'
+  # metadata and checksums. The tests that need a service skip themselves
+  # without FLOB_TEST_S3, so the step asks that each ran: a skip is a pass.
+  # TestS3PresignAddService fails when the checksum probe does, so its pass
+  # also says the direct upload was tried, not handed out nowhere.
+  #
+  # The image is told by its environment what it would be told by arguments,
+  # which a service cannot be given: `versitygw --port :7070 --health /health
+  # posix /gw`. The default `--object-lock-mode flock` is what makes
+  # `If-None-Match: *` work.
+  s3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      versitygw:
+        image: versity/versitygw:v1.12.0
+        env:
+          ROOT_ACCESS_KEY: flob
+          ROOT_SECRET_KEY: flob-secret
+          VGW_BACKEND: posix
+          VGW_BACKEND_ARG: /gw
+          VGW_PORT: ":7070"
+          VGW_HEALTH: /health
+        ports:
+          - 7070:7070
+        options: >-
+          --tmpfs /gw
+          --health-cmd "wget -q -O /dev/null http://127.0.0.1:7070/health"
+          --health-interval 2s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: A bucket
+        run: curl -sf --aws-sigv4 'aws:amz:us-east-1:s3' --user flob:flob-secret -X PUT http://127.0.0.1:7070/flob-test
+      - name: Test the S3 store against it
+        shell: bash
+        env:
+          FLOB_TEST_S3: http://flob:flob-secret@127.0.0.1:7070/flob-test
+        run: |
+          go test -race -count=1 -run 'Service$' -v -trimpath -timeout 10m . | tee "$RUNNER_TEMP/s3.out"
+          for t in TestS3PresignAddService TestS3PresignAddService/reclaim TestS3PresignAddService/no_URL_from_a_store_whose_probe_failed TestS3NamespaceUploadService TestS3NamespaceUploadService/reclaim TestS3EmptyBlobService; do
+            grep -q -- "--- PASS: $t (" "$RUNNER_TEMP/s3.out" || { echo "$t did not run"; exit 1; }
+          done
+
   # The OPFS store runs only in a dedicated worker of a browser: its tests are
   # the js/wasm test binary, run by opfstest/run.mjs in headless Chromium.
   opfs:
