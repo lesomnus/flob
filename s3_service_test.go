@@ -305,6 +305,12 @@ func TestS3PresignAddService(t *testing.T) {
 		if !errors.Is(err, ErrPresignUnavailable) {
 			t.Fatalf("presign add = %+v, %v; want ErrPresignUnavailable", up, err)
 		}
+		if err := blind.CheckPresign(t.Context()); !errors.Is(err, ErrPresignUnavailable) {
+			t.Fatalf("check presign = %v; want ErrPresignUnavailable", err)
+		}
+		if err := stores.CheckPresign(t.Context()); err != nil {
+			t.Fatalf("check presign of the service itself = %v; want nil", err)
+		}
 	})
 }
 
@@ -447,6 +453,59 @@ func TestS3NamespaceUploadService(t *testing.T) {
 	cb, _ := io.ReadAll(cres.Body)
 	cres.Body.Close()
 	t.Logf("CopyObject onto an existing key with If-None-Match: *: %d %s", cres.StatusCode, firstLine(string(cb)))
+
+	t.Run("erase", func(t *testing.T) {
+		const content = "uploaded, taken, uploaded again and erased"
+		d := DigestFromBytes([]byte(content))
+		up, err := a.PresignUpload(t.Context(), d, int64(len(content)), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		send := func() {
+			t.Helper()
+			if status, said := sendUpload(t, up, up.Header, content); status != http.StatusOK {
+				t.Fatalf("PUT = %d %s", status, said)
+			}
+		}
+		send()
+		if _, err := a.TakeUpload(t.Context(), Meta{Digest: d}); err != nil {
+			t.Fatal(err)
+		}
+		send()
+		if err := a.Erase(t.Context(), d); err != nil {
+			t.Fatal(err)
+		}
+		if there(stores.uploadKey(d, "a")) || there(stores.refKey(d, "a")) {
+			t.Fatal("the erase left the upload or the reference")
+		}
+		if _, err := a.TakeUpload(t.Context(), Meta{Digest: d}); !errors.Is(err, ErrNotExist) {
+			t.Fatalf("take after an erase = %v; want ErrNotExist", err)
+		}
+		// Neither is there now.
+		if err := a.Erase(t.Context(), d); err != nil {
+			t.Fatalf("second erase = %v", err)
+		}
+	})
+
+	t.Run("drop uploads", func(t *testing.T) {
+		const content = "uploaded and dropped"
+		d := DigestFromBytes([]byte(content))
+		for _, s := range []*S3Store{a, b} {
+			up, err := s.PresignUpload(t.Context(), d, int64(len(content)), time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status, said := sendUpload(t, up, up.Header, content); status != http.StatusOK {
+				t.Fatalf("PUT = %d %s", status, said)
+			}
+		}
+		if err := a.DropUploads(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if there(stores.uploadKey(d, "a")) || !there(stores.uploadKey(d, "b")) {
+			t.Fatal("want a's upload gone and b's kept")
+		}
+	})
 
 	t.Run("reclaim", func(t *testing.T) {
 		const content = "uploaded for a namespace and never taken"

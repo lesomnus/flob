@@ -193,9 +193,10 @@ type UploadPresigner interface {
 	// with no URL: nothing needs uploading. When this store already
 	// references d, it is [ErrAlreadyExists]. When the store cannot issue an
 	// upload the service will check -- the service was not shown to check
-	// checksums, or d is not sha256, or size is over the limit of one upload
-	// -- it is [ErrPresignUnavailable], and the caller adds the blob through
-	// [Store.Add] instead.
+	// checksums, or d is not sha256 -- it is [ErrPresignUnavailable] with the
+	// cause, and the caller may add the blob through [Store.Add] instead. A
+	// size over the limit of one upload is [ErrBlobTooLarge]. Any other error
+	// is a request that failed.
 	PresignAdd(ctx context.Context, d Digest, size int64, ttl time.Duration) (PresignedUpload, error)
 }
 
@@ -213,9 +214,39 @@ type PresignedUpload struct {
 	Header http.Header
 }
 
-// ErrPresignUnavailable is an upload [UploadPresigner.PresignAdd] does not
-// issue; the blob can still be added through [Store.Add].
+// ErrPresignUnavailable is an upload [UploadPresigner.PresignAdd] or
+// [NamespaceUploader.PresignUpload] does not issue, wrapped with the cause; the
+// blob can still be added through [Store.Add]. See [PresignChecker].
 var ErrPresignUnavailable = errors.New("presigned upload unavailable")
+
+// PresignChecker is an optional capability of a pool whose stores are
+// [UploadPresigner] or [NamespaceUploader]: it says whether they issue uploads,
+// before anybody needs one.
+type PresignChecker interface {
+	// CheckPresign is nil when uploads are issued. When they are not, it is
+	// [ErrPresignUnavailable] with the cause, for the operator to read. Any
+	// other error is that it could not be found out. A pool that is not
+	// known to issue uploads asks its service anew at each call; between
+	// calls, a cause it found is what an upload is refused with, and the
+	// service is asked again from time to time.
+	CheckPresign(ctx context.Context) error
+}
+
+// AsPresignChecker follows Unwrap() Stores to discover the [PresignChecker] of
+// a pool, or false if none is found.
+func AsPresignChecker(s Stores) (PresignChecker, bool) {
+	for s != nil {
+		if c, ok := s.(PresignChecker); ok {
+			return c, true
+		}
+		u, ok := s.(interface{ Unwrap() Stores })
+		if !ok {
+			break
+		}
+		s = u.Unwrap()
+	}
+	return nil, false
+}
 
 // AsUploadPresigner returns the first [UploadPresigner] in s's decorator chain,
 // following Unwrap() Store methods, or false if none is found. CacheStore and
@@ -264,9 +295,8 @@ type NamespaceUploader interface {
 	//
 	// When this store already references d, it is [ErrAlreadyExists]. When
 	// only the pool or another store holds d, it is a URL all the same: the
-	// caller has to send the bytes. It is [ErrPresignUnavailable] where
-	// [UploadPresigner.PresignAdd] is, and the caller adds the blob through
-	// [Store.Add] instead.
+	// caller has to send the bytes. It is [ErrPresignUnavailable] and
+	// [ErrBlobTooLarge] where [UploadPresigner.PresignAdd] is.
 	PresignUpload(ctx context.Context, d Digest, size int64, ttl time.Duration) (PresignedUpload, error)
 	// TakeUpload makes this store's upload of m.Digest a blob of the store,
 	// with m.Labels as its labels: the pool gains the blob if it lacks it, the
@@ -285,8 +315,14 @@ type NamespaceUploader interface {
 	// validation error from [Digest.Sanitize].
 	//
 	// An upload must be taken within the grace of the pool's [Reclaimer]; one
-	// that is not is removed by a reclaim.
+	// that is not is removed by a reclaim, and [Store.Erase] of its digest
+	// removes it with the store's reference.
 	TakeUpload(ctx context.Context, m Meta) (Meta, error)
+	// DropUploads removes every upload of this store's that was not taken.
+	// [Walker.Walk] does not list them, so emptying a store is DropUploads and
+	// then an Erase of each blob Walk yields. A URL issued before and not
+	// expired still uploads.
+	DropUploads(ctx context.Context) error
 }
 
 // AsNamespaceUploader returns the first [NamespaceUploader] in s's decorator

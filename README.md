@@ -136,7 +136,7 @@ if !ok {
 upload, err := up.PresignAdd(ctx, digest, size, 15*time.Minute)
 switch {
 case errors.Is(err, flob.ErrPresignUnavailable):
-    // Add as usual.
+    // Add as usual, or refuse: the error has the cause.
 case err != nil:
     return err
 case upload.Pooled:
@@ -152,6 +152,10 @@ meta, err := linker.LinkPool(ctx, flob.Meta{Digest: digest, Size: size, Labels: 
 The URL is a single `PUT` of the blob, signed over its SHA-256 and its length,
 so the service refuses any other bytes under the digest's key; it is only issued
 where the service was shown to check that (see [s3.md](s3.md#presigned-upload)).
+A host that would rather know before the first upload asks the pool:
+`flob.AsPresignChecker(stores)` finds `CheckPresign(ctx)`, which is `nil`, or
+`ErrPresignUnavailable` with the cause, or another error when the service did not
+answer. A blob over the 5 GiB one `PUT` takes is `ErrBlobTooLarge`.
 The upload adds nothing to the store. `PoolLinker.LinkPool` does: it adds to a
 store a blob its pool already holds, without its bytes passing through flob.
 Memory, OS, S3 and SQL implement it.
@@ -181,7 +185,7 @@ if !ok {
 upload, err := nu.PresignUpload(ctx, digest, size, 15*time.Minute)
 switch {
 case errors.Is(err, flob.ErrPresignUnavailable):
-    // Add as usual.
+    // Add as usual, or refuse: the error has the cause.
 case err != nil:
     return err // ErrAlreadyExists: the namespace has it.
 default:
@@ -201,7 +205,10 @@ digest, whether or not the pool or another namespace holds it. So a namespace
 that knows only a digest gets nothing it could not get from `Add`. One that
 already references it is `ErrAlreadyExists`; a size that is not the upload's is
 `ErrDigestMismatch`. An upload must be taken within the reclaim's `grace`; a
-reclaim removes one older than that. Memory, OS, SQL and OPFS do not implement
+reclaim removes one older than that. `Erase` of the digest removes the
+namespace's upload of it as well. `Walk` lists only what the namespace
+references, so emptying one that takes direct uploads is `nu.DropUploads(ctx)`
+and then an `Erase` of each blob walked. Memory, OS, SQL and OPFS do not implement
 it: their uploads go through `Add`. HTTP does not expose it.
 
 ## Adopt a file into the filesystem store

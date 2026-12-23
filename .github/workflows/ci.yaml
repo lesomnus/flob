@@ -125,7 +125,7 @@ jobs:
           FLOB_TEST_S3: http://flob:flob-secret@127.0.0.1:7070/flob-test
         run: |
           go test -race -count=1 -run 'Service$' -v -trimpath -timeout 10m . | tee "$RUNNER_TEMP/s3.out"
-          for t in TestS3PresignAddService TestS3PresignAddService/reclaim TestS3PresignAddService/no_URL_from_a_store_whose_probe_failed TestS3NamespaceUploadService TestS3NamespaceUploadService/reclaim TestS3EmptyBlobService; do
+          for t in TestS3PresignAddService TestS3PresignAddService/reclaim TestS3PresignAddService/no_URL_from_a_store_whose_probe_failed TestS3NamespaceUploadService TestS3NamespaceUploadService/erase TestS3NamespaceUploadService/drop_uploads TestS3NamespaceUploadService/reclaim TestS3EmptyBlobService; do
             grep -q -- "--- PASS: $t (" "$RUNNER_TEMP/s3.out" || { echo "$t did not run"; exit 1; }
           done
 

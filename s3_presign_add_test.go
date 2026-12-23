@@ -258,7 +258,7 @@ func TestS3PresignAdd(t *testing.T) {
 			}
 		}
 
-		// A probe that got no answer: refused, and asked again next time.
+		// A probe that got no answer: its error, and asked again next time.
 		var fail atomic.Bool
 		fail.Store(true)
 		e := newPresignAddEnv(t, S3DirectAddProbe, func(m *mockS3) {
@@ -269,8 +269,8 @@ func TestS3PresignAdd(t *testing.T) {
 				return 0
 			}
 		})
-		if _, err := e.stores.Use("ns").(UploadPresigner).PresignAdd(t.Context(), d, size, time.Minute); !errors.Is(err, ErrPresignUnavailable) {
-			t.Fatalf("presign add with no answer from the probe = %v; want ErrPresignUnavailable", err)
+		if _, err := e.stores.Use("ns").(UploadPresigner).PresignAdd(t.Context(), d, size, time.Minute); err == nil || errors.Is(err, ErrPresignUnavailable) || !strings.Contains(err.Error(), "503") {
+			t.Fatalf("presign add with no answer from the probe = %v; want the 503", err)
 		}
 		fail.Store(false)
 		presign(t, e, "ns")
@@ -301,8 +301,8 @@ func TestS3PresignAdd(t *testing.T) {
 		if _, err := p.PresignAdd(t.Context(), Digest(digest.SHA512.FromString(content)), size, time.Minute); !errors.Is(err, ErrPresignUnavailable) {
 			t.Fatalf("sha512 = %v; want ErrPresignUnavailable", err)
 		}
-		if _, err := p.PresignAdd(t.Context(), d, s3PutLimit+1, time.Minute); !errors.Is(err, ErrPresignUnavailable) {
-			t.Fatalf("over one PUT = %v; want ErrPresignUnavailable", err)
+		if _, err := p.PresignAdd(t.Context(), d, s3PutLimit+1, time.Minute); !errors.Is(err, ErrBlobTooLarge) || errors.Is(err, ErrPresignUnavailable) {
+			t.Fatalf("over one PUT = %v; want ErrBlobTooLarge", err)
 		}
 		if _, err := p.PresignAdd(t.Context(), d, -1, time.Minute); err == nil {
 			t.Fatal("negative size: want an error")
