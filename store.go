@@ -285,7 +285,8 @@ type NamespaceUploader interface {
 	// validation error from [Digest.Sanitize].
 	//
 	// An upload must be taken within the grace of the pool's [Reclaimer]; one
-	// that is not is removed by a reclaim.
+	// that is not is removed by a reclaim, and [Store.Erase] of its digest
+	// removes it with the store's reference.
 	TakeUpload(ctx context.Context, m Meta) (Meta, error)
 }
 
@@ -317,6 +318,11 @@ func unwrapLinkSource(s Store) Store {
 	return nil
 }
 
+	// DropUploads removes every upload of this store's that was not taken.
+	// [Walker.Walk] does not list them, so emptying a store is DropUploads and
+	// then an Erase of each blob Walk yields. A URL issued before and not
+	// expired still uploads.
+	DropUploads(ctx context.Context) error
 // Walker optionally inventories blobs physically held in a store's namespace.
 // Walk yields lazy Info values without promising order or a coherent snapshot.
 // Concurrent changes may be omitted. A failure is yielded once, then iteration

@@ -18,9 +18,9 @@ package flob
 // observable from a store only if that store's refs/ marker exists, and every
 // visibility decision (Stat/Open/Label/Add's dup check) reads the marker. Open
 // additionally checks the shared object's availability and representation.
-// Erase removes only the namespace reference. The store segment comes first so
-// one namespace's references share a listing prefix; point lookups build the
-// full key and do not depend on the order.
+// Erase removes only the namespace's reference and its upload. The store segment
+// comes first so one namespace's references share a listing prefix; point
+// lookups build the full key and do not depend on the order.
 
 import (
 	"bytes"
@@ -250,7 +250,12 @@ func (s *S3Stores) refKey(d Digest, id string) string {
 // uploadKey is where a client's upload of d for the store id goes; see
 // [S3Store.PresignUpload].
 func (s *S3Stores) uploadKey(d Digest, id string) string {
-	return s.prefix + "up/" + namespaceSegment(id) + "/" + d.Algorithm().String() + "/" + d.Encoded()
+	return s.uploadPrefix(id) + d.Algorithm().String() + "/" + d.Encoded()
+}
+
+// uploadPrefix is the listing prefix that holds every upload of one namespace.
+func (s *S3Stores) uploadPrefix(id string) string {
+	return s.prefix + "up/" + namespaceSegment(id) + "/"
 }
 
 // refPrefix is the listing prefix that holds every reference of one namespace.
@@ -1256,8 +1261,13 @@ func (s *S3Store) Erase(ctx context.Context, d Digest) error {
 		return nil
 	}
 
-	// Remove only this store's reference. The shared blob is deliberately NOT
-	// reclaimed here.
+	// The upload first: a take that is running and has not found it yet then
+	// finds nothing, and the reference of one that has is removed below if it
+	// is written by then.
+	dropped := s.stores.deleteKey(ctx, s.stores.uploadKey(d, s.id))
+
+	// Of the pool, remove only this store's reference. The shared blob is
+	// deliberately NOT reclaimed here.
 	//
 	// S3 has no atomic "delete this object only if no other object references
 	// it". An inline reclamation (LIST refs -> if none, DELETE blob) is a
@@ -1274,7 +1284,7 @@ func (s *S3Store) Erase(ctx context.Context, d Digest) error {
 	// Reclamation is instead the sweep [S3Stores.Reclaim], which puts a blob
 	// nothing references aside before it removes it, so that a reference such
 	// an Add writes meanwhile still reads; see s3.md.
-	return s.stores.deleteKey(ctx, s.stores.refKey(d, s.id))
+	return errors.Join(dropped, s.stores.deleteKey(ctx, s.stores.refKey(d, s.id)))
 }
 
 // setLabelMeta writes each label as an x-amz-meta-<key> header. Multi-valued
@@ -1330,6 +1340,30 @@ func canonicalQuery(q url.Values) string {
 		return pairs[i].v < pairs[j].v
 	})
 	var b strings.Builder
+// DropUploads implements [NamespaceUploader]: it lists up/<store>/ and deletes
+// every key there.
+func (s *S3Store) DropUploads(ctx context.Context) error {
+	// Listed whole before anything is deleted, so that no page is read of a
+	// listing that is changing.
+	var keys []string
+	for entry, err := range s.stores.listRefs(ctx, s.stores.uploadPrefix(s.id), "") {
+		if err != nil {
+			return err
+		}
+		keys = append(keys, entry.Key)
+	}
+	for _, key := range keys {
+		if err := s.stores.deleteKey(ctx, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Erase removes this store's reference to d and its upload of d that was not
+// taken, if there is one, so that a [S3Store.TakeUpload] after it finds nothing.
+// A URL from [S3Store.PresignUpload] that has not expired still puts the bytes
+// back in up/. Both are tried; an error is of either.
 	for i, p := range pairs {
 		if i > 0 {
 			b.WriteByte('&')

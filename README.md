@@ -201,7 +201,10 @@ digest, whether or not the pool or another namespace holds it. So a namespace
 that knows only a digest gets nothing it could not get from `Add`. One that
 already references it is `ErrAlreadyExists`; a size that is not the upload's is
 `ErrDigestMismatch`. An upload must be taken within the reclaim's `grace`; a
-reclaim removes one older than that. Memory, OS, SQL and OPFS do not implement
+reclaim removes one older than that. `Erase` of the digest removes the
+namespace's upload of it as well. `Walk` lists only what the namespace
+references, so emptying one that takes direct uploads is `nu.DropUploads(ctx)`
+and then an `Erase` of each blob walked. Memory, OS, SQL and OPFS do not implement
 it: their uploads go through `Add`. HTTP does not expose it.
 
 ## Adopt a file into the filesystem store

@@ -473,6 +473,105 @@ func TestS3NamespaceUpload(t *testing.T) {
 		}
 	})
 
+	t.Run("erased, an upload no take took is gone with the reference", func(t *testing.T) {
+		e := newPresignAddEnv(t, S3DirectAddAlways, nil)
+		s := e.stores.Use("ns")
+		up := presign(t, e, "ns")
+		put(t, e, "other")
+
+		// Never taken.
+		e.send(t, up, nil, content)
+		if err := s.Erase(t.Context(), d); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := take(t, e, "ns", Meta{Digest: d}); !errors.Is(err, ErrNotExist) {
+			t.Fatalf("take after an erase = %v; want ErrNotExist", err)
+		}
+
+		// Taken, and sent again by the URL that has not expired.
+		for range 2 {
+			e.send(t, up, nil, content)
+			if _, err := s.Stat(t.Context(), d); errors.Is(err, ErrNotExist) {
+				if _, err := take(t, e, "ns", Meta{Digest: d}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if !e.mock.has(upload("ns")) || e.mock.countPrefix("refs/ns/") != 1 {
+			t.Fatal("want the reference and an upload beside it")
+		}
+		if err := s.Erase(t.Context(), d); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Stat(t.Context(), d); !errors.Is(err, ErrNotExist) {
+			t.Fatalf("stat after an erase = %v; want ErrNotExist", err)
+		}
+		if _, err := take(t, e, "ns", Meta{Digest: d}); !errors.Is(err, ErrNotExist) {
+			t.Fatalf("take after an erase = %v; want ErrNotExist", err)
+		}
+		if !e.mock.has(upload("other")) {
+			t.Fatal("erased another namespace's upload")
+		}
+	})
+
+	t.Run("an erase that could not remove one of them says so and removes the other", func(t *testing.T) {
+		for _, part := range []string{"/up/", "/refs/"} {
+			e := newPresignAddEnv(t, S3DirectAddAlways, nil)
+			s := e.stores.Use("ns")
+			up := presign(t, e, "ns")
+			e.send(t, up, nil, content)
+			if _, err := take(t, e, "ns", Meta{Digest: d}); err != nil {
+				t.Fatal(err)
+			}
+			e.send(t, up, nil, content)
+			e.mock.deleteHook = func(r *http.Request) int {
+				if strings.Contains(r.URL.Path, part) {
+					return http.StatusForbidden
+				}
+				return 0
+			}
+			if err := s.Erase(t.Context(), d); err == nil {
+				t.Fatalf("erase with DELETE of %s refused: want an error", part)
+			}
+			if got := e.mock.countPrefix("up/") + e.mock.countPrefix("refs/"); got != 1 {
+				t.Fatalf("DELETE of %s refused: %d objects are left; want the one", part, got)
+			}
+		}
+	})
+
+	t.Run("dropped, no upload of the namespace is left", func(t *testing.T) {
+		e := newPresignAddEnv(t, S3DirectAddAlways, nil)
+		// "ns2" and "n" share a prefix of the name with "ns".
+		for _, ns := range []string{"ns", "ns2", "n"} {
+			put(t, e, ns)
+		}
+		const more = "another upload"
+		md := DigestFromBytes([]byte(more))
+		u := e.stores.Use("ns").(NamespaceUploader)
+		if status := e.send(t, must(u.PresignUpload(t.Context(), md, int64(len(more)), time.Minute)), nil, more); status != http.StatusOK {
+			t.Fatalf("PUT = %d", status)
+		}
+		if _, err := u.TakeUpload(t.Context(), Meta{Digest: md}); err != nil {
+			t.Fatal(err)
+		}
+		if err := u.DropUploads(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if e.mock.countPrefix("up/ns/") != 0 || e.mock.countPrefix("up/") != 2 {
+			t.Fatal("want the uploads of ns gone and the others kept")
+		}
+		if _, err := e.stores.Use("ns").Stat(t.Context(), md); err != nil {
+			t.Fatalf("stat of a taken upload = %v; want it kept", err)
+		}
+		if err := u.DropUploads(t.Context()); err != nil {
+			t.Fatalf("with none: %v", err)
+		}
+		e.mock.deleteHook = func(*http.Request) int { return http.StatusForbidden }
+		if err := e.stores.Use("n").(NamespaceUploader).DropUploads(t.Context()); err == nil {
+			t.Fatal("with DELETE refused: want an error")
+		}
+	})
+
 	t.Run("the service refuses what was not signed", func(t *testing.T) {
 		e := newPresignAddEnv(t, S3DirectAddProbe, nil)
 		up := presign(t, e, "ns")
