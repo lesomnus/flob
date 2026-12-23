@@ -575,8 +575,11 @@ func TestS3NamespaceUpload(t *testing.T) {
 		if _, err := u.PresignUpload(t.Context(), Digest(digest.SHA512.FromString(content)), size, time.Minute); !errors.Is(err, ErrPresignUnavailable) {
 			t.Fatalf("sha512 = %v; want ErrPresignUnavailable", err)
 		}
-		if _, err := u.PresignUpload(t.Context(), d, s3PutLimit+1, time.Minute); !errors.Is(err, ErrPresignUnavailable) {
-			t.Fatalf("over one PUT = %v; want ErrPresignUnavailable", err)
+		if _, err := u.PresignUpload(t.Context(), d, s3PutLimit+1, time.Minute); !errors.Is(err, ErrBlobTooLarge) || errors.Is(err, ErrPresignUnavailable) {
+			t.Fatalf("over one PUT = %v; want ErrBlobTooLarge", err)
+		}
+		if _, err := u.PresignUpload(t.Context(), d, s3PutLimit, time.Minute); err != nil {
+			t.Fatalf("exactly one PUT's limit = %v; want a URL", err)
 		}
 		if _, err := u.PresignUpload(t.Context(), d, -1, time.Minute); err == nil {
 			t.Fatal("negative size: want an error")

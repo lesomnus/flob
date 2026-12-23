@@ -949,7 +949,7 @@ func (s *S3Stores) presignable(ctx context.Context, op string, d Digest, size in
 		return "", fmt.Errorf("s3: %s: negative size %d", op, size)
 	}
 	if size > s3PutLimit {
-		return "", fmt.Errorf("%w: %d bytes is more than one PUT takes", ErrPresignUnavailable, size)
+		return "", fmt.Errorf("%w: %d bytes, and one PUT takes %d", ErrBlobTooLarge, size, int64(s3PutLimit))
 	}
 	if !s.streams(ctx) {
 		return "", fmt.Errorf("%w: the service was not shown to check x-amz-checksum-sha256", ErrPresignUnavailable)

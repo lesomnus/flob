@@ -301,8 +301,8 @@ func TestS3PresignAdd(t *testing.T) {
 		if _, err := p.PresignAdd(t.Context(), Digest(digest.SHA512.FromString(content)), size, time.Minute); !errors.Is(err, ErrPresignUnavailable) {
 			t.Fatalf("sha512 = %v; want ErrPresignUnavailable", err)
 		}
-		if _, err := p.PresignAdd(t.Context(), d, s3PutLimit+1, time.Minute); !errors.Is(err, ErrPresignUnavailable) {
-			t.Fatalf("over one PUT = %v; want ErrPresignUnavailable", err)
+		if _, err := p.PresignAdd(t.Context(), d, s3PutLimit+1, time.Minute); !errors.Is(err, ErrBlobTooLarge) || errors.Is(err, ErrPresignUnavailable) {
+			t.Fatalf("over one PUT = %v; want ErrBlobTooLarge", err)
 		}
 		if _, err := p.PresignAdd(t.Context(), d, -1, time.Minute); err == nil {
 			t.Fatal("negative size: want an error")
