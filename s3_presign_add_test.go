@@ -258,7 +258,7 @@ func TestS3PresignAdd(t *testing.T) {
 			}
 		}
 
-		// A probe that got no answer: refused, and asked again next time.
+		// A probe that got no answer: its error, and asked again next time.
 		var fail atomic.Bool
 		fail.Store(true)
 		e := newPresignAddEnv(t, S3DirectAddProbe, func(m *mockS3) {
@@ -269,8 +269,8 @@ func TestS3PresignAdd(t *testing.T) {
 				return 0
 			}
 		})
-		if _, err := e.stores.Use("ns").(UploadPresigner).PresignAdd(t.Context(), d, size, time.Minute); !errors.Is(err, ErrPresignUnavailable) {
-			t.Fatalf("presign add with no answer from the probe = %v; want ErrPresignUnavailable", err)
+		if _, err := e.stores.Use("ns").(UploadPresigner).PresignAdd(t.Context(), d, size, time.Minute); err == nil || errors.Is(err, ErrPresignUnavailable) || !strings.Contains(err.Error(), "503") {
+			t.Fatalf("presign add with no answer from the probe = %v; want the 503", err)
 		}
 		fail.Store(false)
 		presign(t, e, "ns")

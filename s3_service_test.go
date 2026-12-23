@@ -305,6 +305,12 @@ func TestS3PresignAddService(t *testing.T) {
 		if !errors.Is(err, ErrPresignUnavailable) {
 			t.Fatalf("presign add = %+v, %v; want ErrPresignUnavailable", up, err)
 		}
+		if err := blind.CheckPresign(t.Context()); !errors.Is(err, ErrPresignUnavailable) {
+			t.Fatalf("check presign = %v; want ErrPresignUnavailable", err)
+		}
+		if err := stores.CheckPresign(t.Context()); err != nil {
+			t.Fatalf("check presign of the service itself = %v; want nil", err)
+		}
 	})
 }
 
@@ -448,12 +454,6 @@ func TestS3NamespaceUploadService(t *testing.T) {
 	cres.Body.Close()
 	t.Logf("CopyObject onto an existing key with If-None-Match: *: %d %s", cres.StatusCode, firstLine(string(cb)))
 
-	t.Run("reclaim", func(t *testing.T) {
-		const content = "uploaded for a namespace and never taken"
-		d := DigestFromBytes([]byte(content))
-		up, err := a.PresignUpload(t.Context(), d, int64(len(content)), time.Minute)
-		if err != nil {
-			t.Fatal(err)
 	t.Run("erase", func(t *testing.T) {
 		const content = "uploaded, taken, uploaded again and erased"
 		d := DigestFromBytes([]byte(content))
@@ -507,6 +507,12 @@ func TestS3NamespaceUploadService(t *testing.T) {
 		}
 	})
 
+	t.Run("reclaim", func(t *testing.T) {
+		const content = "uploaded for a namespace and never taken"
+		d := DigestFromBytes([]byte(content))
+		up, err := a.PresignUpload(t.Context(), d, int64(len(content)), time.Minute)
+		if err != nil {
+			t.Fatal(err)
 		}
 		if status, said := sendUpload(t, up, up.Header, content); status != http.StatusOK {
 			t.Fatalf("PUT = %d %s", status, said)

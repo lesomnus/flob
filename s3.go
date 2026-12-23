@@ -54,6 +54,7 @@ var (
 	_ UploadPresigner   = (*S3Store)(nil)
 	_ PoolLinker        = (*S3Store)(nil)
 	_ NamespaceUploader = (*S3Store)(nil)
+	_ PresignChecker    = (*S3Stores)(nil)
 )
 
 // metaSizeKey is the reserved x-amz-meta suffix that records a blob's size on the
@@ -127,10 +128,13 @@ type S3Config struct {
 type S3DirectAdd int
 
 const (
-	// S3DirectAddProbe checks once, on the first Add that could stream, that
-	// the service rejects a PUT whose x-amz-checksum-sha256 is wrong and
-	// accepts one whose checksum is right. Adds spool until the check has an
-	// answer; a check that fails for any other reason is tried again later.
+	// S3DirectAddProbe checks, on the first Add that could stream or the first
+	// presigned upload, that the service rejects a PUT whose
+	// x-amz-checksum-sha256 is wrong and accepts one whose checksum is right.
+	// Others wait for the answer. A service that passed is not asked again. One
+	// that did not is, at most once a minute or when [S3Stores.CheckPresign]
+	// asks, and one that gave no answer is by the next that needs it; until
+	// then Adds spool.
 	S3DirectAddProbe S3DirectAdd = iota
 	// S3DirectAddAlways streams without checking the service.
 	S3DirectAddAlways
@@ -705,52 +709,126 @@ func (c *notifyCloser) Close() error {
 	return nil
 }
 
-// checksumProbe remembers whether the service checks x-amz-checksum-sha256.
+// How long a service that was found not to check x-amz-checksum-sha256 is taken
+// at its word before it is asked again, and how long one ask may take.
+const (
+	s3ProbeAgain   = time.Minute
+	s3ProbeTimeout = 30 * time.Second
+)
+
+// checksumProbe remembers whether the service checks x-amz-checksum-sha256, and
+// why not.
 type checksumProbe struct {
-	mu      sync.Mutex
-	running bool
-	known   bool
-	checks  bool
+	mu sync.Mutex
+	// run is the ask under way, nil when there is none.
+	run *checksumProbeRun
+	// checks is that the service was shown to check. It stands.
+	checks bool
+	// refused is why the service was not shown to check, as of asked. It is
+	// asked again after s3ProbeAgain: a right that was missing may be given.
+	refused error
+	asked   time.Time
+	// stored is that the service stored a body its checksum did not match. It
+	// stands whatever a probe says: one that passed is what let that body be
+	// sent.
+	stored error
+}
+
+// checksumProbeRun is one ask, shared by every caller that waits for it; err is
+// its answer once done is closed.
+type checksumProbeRun struct {
+	done chan struct{}
+	err  error
 }
 
 // ignored records that the service stored a body its checksum did not match.
 func (p *checksumProbe) ignored() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.known, p.checks = true, false
+	p.checks = false
+	p.stored = fmt.Errorf("%w: the service stored a blob that does not match its x-amz-checksum-sha256", ErrPresignUnavailable)
 }
 
 // streams reports whether Add may stream a blob instead of spooling it; see
-// [S3DirectAdd]. While the first probe runs, other Adds spool rather than wait.
+// [S3DirectAdd].
 func (s *S3Stores) streams(ctx context.Context) bool {
+	return s.checksChecksums(ctx, false) == nil
+}
+
+// CheckPresign implements [PresignChecker], for [S3Store.PresignAdd] and
+// [S3Store.PresignUpload] alike: what [S3Config.DirectAdd] says, and with
+// [S3DirectAddProbe] what the service answers the probe, asked anew unless it
+// has passed. It says nothing of the credentials' rights to blob/ and up/: a
+// URL signed by credentials that may not write there is refused by the service
+// when it is used.
+func (s *S3Stores) CheckPresign(ctx context.Context) error {
+	return s.checksChecksums(ctx, true)
+}
+
+// checksChecksums is nil where the service is known to check
+// x-amz-checksum-sha256, [ErrPresignUnavailable] with the cause where it is
+// known not to have been shown to, and any other error where it gave no answer.
+// A caller that arrives while the service is being asked waits for that answer.
+// again asks a service that refused before without waiting for s3ProbeAgain.
+func (s *S3Stores) checksChecksums(ctx context.Context, again bool) error {
 	switch s.directAdd {
 	case S3DirectAddAlways:
-		return true
+		return nil
 	case S3DirectAddNever:
-		return false
+		return fmt.Errorf("%w: S3Config.DirectAdd is S3DirectAddNever", ErrPresignUnavailable)
 	}
 
 	p := s.checksums
 	p.mu.Lock()
-	if p.known || p.running {
+	switch {
+	case p.stored != nil:
 		defer p.mu.Unlock()
-		return p.known && p.checks
+		return p.stored
+	case p.checks:
+		p.mu.Unlock()
+		return nil
+	case p.refused != nil && !again && s.signer.now().Before(p.asked.Add(s3ProbeAgain)):
+		defer p.mu.Unlock()
+		return p.refused
 	}
-	p.running = true
+	run := p.run
+	if run == nil {
+		run = &checksumProbeRun{done: make(chan struct{})}
+		p.run = run
+		// The answer is every waiting caller's, so it does not end with the
+		// one that happened to ask first.
+		go s.runProbe(context.WithoutCancel(ctx), run)
+	}
 	p.mu.Unlock()
 
-	checks, err := s.probeChecksums(ctx)
+	select {
+	case <-run.done:
+		return run.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
+// runProbe asks the service and records what it answered.
+func (s *S3Stores) runProbe(ctx context.Context, run *checksumProbeRun) {
+	ctx, cancel := context.WithTimeout(ctx, s3ProbeTimeout)
+	defer cancel()
+	err := s.probeChecksums(ctx)
+
+	p := s.checksums
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.running = false
-	if err != nil {
-		return false
+	switch {
+	case p.stored != nil:
+		err = p.stored
+	case err == nil:
+		p.checks, p.refused = true, nil
+	case errors.Is(err, ErrPresignUnavailable):
+		p.refused, p.asked = err, s.signer.now()
 	}
-	if !p.known {
-		p.known, p.checks = true, checks
-	}
-	return p.known && p.checks
+	run.err = err
+	p.run = nil
+	close(run.done)
 }
 
 // probeKey is where [S3Stores.probeChecksums] writes; it holds nothing between
@@ -761,46 +839,47 @@ func (s *S3Stores) probeKey() string {
 
 // probeChecksums asks the service whether it checks x-amz-checksum-sha256 on an
 // UNSIGNED-PAYLOAD PUT: it must refuse a body whose checksum is wrong with 400,
-// and store one whose checksum is right. Any other refusal is also a no. The
-// error is for an answer it could not get: a failed request or a 5xx. Deleting
-// the probe object afterwards is only tidying: without permission to delete,
-// it stays, and the answer stands.
-func (s *S3Stores) probeChecksums(ctx context.Context) (bool, error) {
+// and store one whose checksum is right. Any other refusal is also a no, which
+// is [ErrPresignUnavailable] with what the service said. Another error is for an
+// answer it could not get: a failed request, a 5xx, or a 4xx that asks to try
+// later. Deleting the probe object afterwards is only tidying: without
+// permission to delete, it stays, and the answer stands.
+func (s *S3Stores) probeChecksums(ctx context.Context) error {
 	key := s.probeKey()
 	body := []byte("flob checksum probe")
-	right := sha256.Sum256(body)
-	wrong := sha256.Sum256(nil)
-
-	res, err := s.putObject(ctx, key, bytes.NewReader(body), int64(len(body)), unsignedPayload, wrong[:])
-	if err != nil {
-		return false, err
+	put := func(sum [sha256.Size]byte) (int, error) {
+		res, err := s.putObject(ctx, key, bytes.NewReader(body), int64(len(body)), unsignedPayload, sum[:])
+		if err != nil {
+			return 0, fmt.Errorf("s3 probe checksum: %w", err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode/100 == 2 {
+			s.deleteKey(ctx, key)
+			return res.StatusCode, nil
+		}
+		return res.StatusCode, statusError("probe checksum: PUT "+key, res)
 	}
-	defer res.Body.Close()
-	switch {
-	case res.StatusCode == http.StatusBadRequest:
-	case res.StatusCode/100 == 2:
-		// Stored regardless.
-		s.deleteKey(ctx, key)
-		return false, nil
-	case res.StatusCode/100 == 4:
-		return false, nil
-	default:
-		return false, statusError("probe checksum", res)
+	refused := func(status int) bool {
+		return status/100 == 4 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
 	}
 
-	res, err = s.putObject(ctx, key, bytes.NewReader(body), int64(len(body)), unsignedPayload, right[:])
-	if err != nil {
-		return false, err
-	}
-	defer res.Body.Close()
-	switch {
-	case res.StatusCode/100 == 2:
-		s.deleteKey(ctx, key)
-		return true, nil
-	case res.StatusCode/100 == 4:
-		return false, nil
+	switch status, err := put(sha256.Sum256(nil)); {
+	case status/100 == 2:
+		return fmt.Errorf("%w: the service does not check x-amz-checksum-sha256: it stored %s with a wrong one", ErrPresignUnavailable, key)
+	case status == http.StatusBadRequest:
+	case refused(status):
+		return fmt.Errorf("%w: %w", ErrPresignUnavailable, err)
 	default:
-		return false, statusError("probe checksum", res)
+		return err
+	}
+
+	switch status, err := put(sha256.Sum256(body)); {
+	case status/100 == 2:
+		return nil
+	case refused(status):
+		return fmt.Errorf("%w: %w", ErrPresignUnavailable, err)
+	default:
+		return err
 	}
 }
 
@@ -907,9 +986,12 @@ const s3PutLimit = 5 << 30
 //
 // It is issued only where the service was shown to check the checksum, as
 // [S3DirectAdd] decides for Add: [S3DirectAddAlways], or [S3DirectAddProbe]
-// once the probe passed. A probe that has not run runs here first; while one
-// runs elsewhere, or once one failed, or with [S3DirectAddNever], the answer is
-// [ErrPresignUnavailable].
+// once the probe passed. A probe that has not run runs here first, and one that
+// runs elsewhere is waited for; one the service refused, and
+// [S3DirectAddNever], are [ErrPresignUnavailable] with the cause (see
+// [S3Stores.CheckPresign]), and one that got no answer is its own error. A size
+// over one PUT's limit is [ErrBlobTooLarge]: Add stores a blob with one PUT
+// too.
 //
 // The upload writes no reference: [S3Store.LinkPool] does, and must within the
 // reclaim's grace of the upload (see [Reclaimer]).
@@ -956,8 +1038,8 @@ func (s *S3Stores) presignable(ctx context.Context, op string, d Digest, size in
 	if size > s3PutLimit {
 		return "", fmt.Errorf("%w: %d bytes, and one PUT takes %d", ErrBlobTooLarge, size, int64(s3PutLimit))
 	}
-	if !s.streams(ctx) {
-		return "", fmt.Errorf("%w: the service was not shown to check x-amz-checksum-sha256", ErrPresignUnavailable)
+	if err := s.checksChecksums(ctx, false); err != nil {
+		return "", err
 	}
 	return d, nil
 }
@@ -1253,6 +1335,30 @@ func (s *S3Store) Label(ctx context.Context, d Digest, labels Labels) error {
 	return s.stores.putRef(ctx, d, s.id, labels, size)
 }
 
+// DropUploads implements [NamespaceUploader]: it lists up/<store>/ and deletes
+// every key there.
+func (s *S3Store) DropUploads(ctx context.Context) error {
+	// Listed whole before anything is deleted, so that no page is read of a
+	// listing that is changing.
+	var keys []string
+	for entry, err := range s.stores.listRefs(ctx, s.stores.uploadPrefix(s.id), "") {
+		if err != nil {
+			return err
+		}
+		keys = append(keys, entry.Key)
+	}
+	for _, key := range keys {
+		if err := s.stores.deleteKey(ctx, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Erase removes this store's reference to d and its upload of d that was not
+// taken, if there is one, so that a [S3Store.TakeUpload] after it finds nothing.
+// A URL from [S3Store.PresignUpload] that has not expired still puts the bytes
+// back in up/. Both are tried; an error is of either.
 func (s *S3Store) Erase(ctx context.Context, d Digest) error {
 	d, err := d.Sanitize()
 	if err != nil {
@@ -1340,30 +1446,6 @@ func canonicalQuery(q url.Values) string {
 		return pairs[i].v < pairs[j].v
 	})
 	var b strings.Builder
-// DropUploads implements [NamespaceUploader]: it lists up/<store>/ and deletes
-// every key there.
-func (s *S3Store) DropUploads(ctx context.Context) error {
-	// Listed whole before anything is deleted, so that no page is read of a
-	// listing that is changing.
-	var keys []string
-	for entry, err := range s.stores.listRefs(ctx, s.stores.uploadPrefix(s.id), "") {
-		if err != nil {
-			return err
-		}
-		keys = append(keys, entry.Key)
-	}
-	for _, key := range keys {
-		if err := s.stores.deleteKey(ctx, key); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// Erase removes this store's reference to d and its upload of d that was not
-// taken, if there is one, so that a [S3Store.TakeUpload] after it finds nothing.
-// A URL from [S3Store.PresignUpload] that has not expired still puts the bytes
-// back in up/. Both are tried; an error is of either.
 	for i, p := range pairs {
 		if i > 0 {
 			b.WriteByte('&')
